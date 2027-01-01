@@ -21,21 +21,29 @@ Dashboard web decodificador y monitor de señales de radio **TETRA** (ETSI EN 30
   - Soporte del selector nativo `selectAudioOutput()` (Chrome/Edge 110+ en Windows) y botón de desbloqueo de nombres reales (`getUserMedia`) cuando el navegador los oculta.
   - Detección en caliente (`devicechange`) y restauración automática de la última salida seleccionada.
 
+- **Motor TetraEar-pa integrado (`hp1crmserver/TetraEar-pa`):**
+  - Port en TypeScript (`src/lib/tetraEarEngine.ts`) con recuperación de temporización a 18 kbaud, demodulación `π/4-DQPSK`, detección de secuencias de entrenamiento (`SYNC`, `NORM_1/2/3`), desaleatorización LFSR, desentrelazado, depuntuado RCPC, decodificador Viterbi de 16 estados y CRC-16 CCITT (`0x1D0F`).
+  - Extracción en tiempo real de `BSCH/SB1` (**MCC**, **MNC**, **Código de color** y país), `AACH/BBK`, `NDB`, `SCH/F`, PDUs MAC/CMCE, mensajes de texto **SDS** (UTF-8 / Latin-1 / **GSM 7-bit**) y coordenadas GPS **LIP** (ETSI TS 100 392-18-1).
+  - Puente Python opcional en `bridge/tetraear_ws_bridge.py` para conectar tu clon local de **TetraEar-pa** (RTL-SDR nativo + códec de voz **ACELP** `cdecoder`/`sdecoder`) enviando tramas y audio `PCM1` por WebSocket (`ws://127.0.0.1:8765`).
+
 ## Estructura del proyecto
 
 ```text
-├── index.html                  # Entrada HTML, metadatos v1.0 y favicon
-├── LICENSE                     # Licencia MIT
-├── package.json                # v1.0.0
+├── bridge/
+│   ├── README.md                 # Guía del puente local TetraEar-pa
+│   └── tetraear_ws_bridge.py     # Puente WebSocket para TetraEar-pa + ACELP
+├── index.html                    # Entrada HTML, metadatos v1.0 y favicon
+├── LICENSE                       # Licencia MIT
+├── package.json                  # v1.0.0
 ├── public/
-│   ├── .nojekyll               # Desactiva Jekyll en GitHub Pages
-│   └── favicon.svg             # Favicon vectorial TETRA RX
+│   ├── .nojekyll                 # Desactiva Jekyll en GitHub Pages
+│   └── favicon.svg               # Favicon vectorial TETRA RX
 ├── README.md
 ├── tsconfig.json
-├── vite.config.ts              # Configuración Vite (base configurable para Pages)
+├── vite.config.ts                # Configuración Vite (base configurable para Pages)
 └── src/
-    ├── App.tsx                 # Orquestación, persistencia de sesión, RTL y audio
-    ├── index.css               # Tailwind v4 y variables de tema claro/oscuro
+    ├── App.tsx                   # Orquestación, persistencia de sesión, RTL y audio
+    ├── index.css                 # Tailwind v4 y variables de tema claro/oscuro
     ├── main.tsx
     ├── components/
     │   ├── AudioOutputPanel.tsx    # Salidas físicas/virtuales Windows y enrutamiento
@@ -47,14 +55,16 @@ Dashboard web decodificador y monitor de señales de radio **TETRA** (ETSI EN 30
     │   ├── SpectrumCanvas.tsx      # Espectro RF y cascada FFT
     │   ├── TdmaTrafficPanel.tsx    # Monitor visual de 4 ranuras TDMA
     │   ├── TelemetryChart.tsx      # Histórico SNR / ocupación 60 s
+    │   ├── TetraEarFramesPanel.tsx # Tramas MAC, SDS, LIP GPS y MCC/MNC
     │   ├── TetraToolsPanel.tsx     # Calculadora ETSI, escáner, conversores
     │   └── TunerPanel.tsx          # Sintonizador manual y memorias locales
     ├── lib/
-    │   ├── audioEngine.ts      # Pipeline Web Audio, setSinkId, PCM y Windows audio
-    │   ├── rtlSource.ts        # WebUSB, WebSocket/PCM1, Audio I/Q y demodulador π/4-DQPSK
-    │   └── tetraEngine.ts      # Cálculos ETSI EN 300 392-2 y CSV
+    │   ├── audioEngine.ts          # Pipeline Web Audio, setSinkId, PCM y Windows audio
+    │   ├── rtlSource.ts            # WebUSB, WebSocket/PCM1, Audio I/Q y demodulador π/4-DQPSK
+    │   ├── tetraEarEngine.ts       # Motor Lower MAC, Viterbi, CMCE, SDS, LIP y MCC/MNC
+    │   └── tetraEngine.ts          # Cálculos ETSI EN 300 392-2 y CSV
     └── types/
-        └── tetra.ts            # Tipos TypeScript compartidos
+        └── tetra.ts                # Tipos TypeScript compartidos
 ```
 
 ## Requisitos

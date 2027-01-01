@@ -1,12 +1,15 @@
 import {
   AudioDeviceOption,
   CallRecord,
+  DecodedTetraFrame,
   IqSamplePoint,
   LockMetrics,
   RtlConfig,
   RtlDeviceInfo,
+  TetraEarStats,
   TimeslotState,
 } from '../types/tetra';
+import {getCountryFromMcc, TetraEarIqDecoder} from './tetraEarEngine';
 
 // Known RTL2832U / RTL-SDR USB Vendor & Product IDs
 export const RTL_USB_FILTERS: Array<{vendorId: number; productId?: number}> = [
@@ -65,6 +68,8 @@ export interface RtlFrameCallbacks {
   onMetrics?: (partial: Partial<LockMetrics>) => void;
   onTimeslots?: (slots: TimeslotState[]) => void;
   onCallEvent?: (call: CallRecord) => void;
+  onFrames?: (frames: DecodedTetraFrame[]) => void;
+  onTetraStats?: (stats: TetraEarStats) => void;
   onStatus?: (message: string) => void;
   onError?: (errorMessage: string) => void;
   onDisconnected?: () => void;
@@ -320,6 +325,8 @@ export class RtlSourceManager {
   private fileOffset = 0;
   private activeMode: RtlConfig['mode'] | null = null;
   private activeConfig: RtlConfig | null = null;
+  private currentFrequencyMHz = 380;
+  private tetraDecoder = new TetraEarIqDecoder();
 
   private getUsb(): NavigatorWithUsb['usb'] | null {
     try {
@@ -345,6 +352,61 @@ export class RtlSourceManager {
 
   public updateActiveConfig(config: RtlConfig): void {
     this.activeConfig = config;
+  }
+
+  public setFrequencyMHz(freqMHz: number): void {
+    if (Math.abs(freqMHz - this.currentFrequencyMHz) > 0.005) {
+      this.currentFrequencyMHz = freqMHz;
+      this.tetraDecoder.reset();
+    }
+  }
+
+  private processCu8Frame(
+    bytes: Uint8Array,
+    outputBins: number,
+    cfg: RtlConfig,
+    baseMetrics: Partial<LockMetrics>,
+    callbacks: RtlFrameCallbacks
+  ): void {
+    const res = computeSpectrumFromCu8(bytes, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
+    callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
+    callbacks.onConstellation(res.constellation);
+    callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
+
+    const tetraOut = this.tetraDecoder.processCu8(
+      bytes,
+      cfg.sampleRateHz,
+      res.afcHz,
+      this.currentFrequencyMHz,
+      res.peakDbm,
+      res.snrDb
+    );
+
+    callbacks.onMetrics?.({
+      ...baseMetrics,
+      rssiDbm: Number(res.peakDbm.toFixed(1)),
+      noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
+      snrDb: Number(res.snrDb.toFixed(1)),
+      afcHz: res.afcHz,
+      evmPercent: res.evmPercent,
+      phaseErrorDeg: res.phaseErrorDeg,
+      locked: res.locked || tetraOut.stats.crcPass > 0,
+      audioMode: 'iq_demod',
+      ...tetraOut.metricsPatch,
+    });
+
+    if (tetraOut.timeslotsPatch) {
+      callbacks.onTimeslots?.(tetraOut.timeslotsPatch);
+    }
+    if (tetraOut.frames.length > 0) {
+      callbacks.onFrames?.(tetraOut.frames);
+    }
+    if (tetraOut.stats.burstsSynced > 0) {
+      callbacks.onTetraStats?.(tetraOut.stats);
+    }
+    for (const c of tetraOut.calls) {
+      callbacks.onCallEvent?.(c);
+    }
   }
 
   public async listAuthorizedUsbDevices(): Promise<RtlDeviceInfo[]> {
@@ -437,6 +499,7 @@ export class RtlSourceManager {
     this.activeMode = 'webusb';
     this.activeConfig = config;
     this.usbAbort = false;
+    this.tetraDecoder.reset();
 
     const info: RtlDeviceInfo = {
       id: `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || '0'}`,
@@ -448,7 +511,7 @@ export class RtlSourceManager {
     };
 
     callbacks.onStatus?.(
-      `RTL2832U conectado por WebUSB (${info.productName}) · Demodulador π/4-DQPSK activo (${(config.sampleRateHz / 1e6).toFixed(3)} MSPS)`
+      `RTL2832U conectado por WebUSB (${info.productName}) · Motor TetraEar π/4-DQPSK + Lower MAC activo`
     );
 
     const readLoop = async () => {
@@ -462,22 +525,16 @@ export class RtlSourceManager {
               result.data.byteLength
             );
             const cfg = this.activeConfig ?? config;
-            const res = computeSpectrumFromCu8(bytes, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
-            callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
-            callbacks.onConstellation(res.constellation);
-            callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
-            callbacks.onMetrics?.({
-              rssiDbm: Number(res.peakDbm.toFixed(1)),
-              noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
-              snrDb: Number(res.snrDb.toFixed(1)),
-              afcHz: res.afcHz,
-              evmPercent: res.evmPercent,
-              phaseErrorDeg: res.phaseErrorDeg,
-              locked: res.locked,
-              carrierLabel: info.productName,
-              carrierService: `WebUSB · ${(cfg.sampleRateHz / 1e6).toFixed(3)} MSPS`,
-              audioMode: 'iq_demod',
-            });
+            this.processCu8Frame(
+              bytes,
+              outputBins,
+              cfg,
+              {
+                carrierLabel: info.productName,
+                carrierService: `WebUSB TetraEar · ${(cfg.sampleRateHz / 1e6).toFixed(3)} MSPS`,
+              },
+              callbacks
+            );
           } else {
             await new Promise((r) => window.setTimeout(r, 40));
           }
@@ -524,10 +581,12 @@ export class RtlSourceManager {
     this.ws = socket;
     this.activeMode = 'websocket';
     this.activeConfig = config;
+    this.currentFrequencyMHz = frequencyMHz;
+    this.tetraDecoder.reset();
     callbacks.onStatus?.(`Conectando a ${url}...`);
 
     socket.onopen = () => {
-      callbacks.onStatus?.(`Conectado a puente RTL/TETRA (${url})`);
+      callbacks.onStatus?.(`Conectado a puente RTL / TetraEar-pa (${url})`);
       this.sendControlCommand({
         cmd: 'configure',
         mode: 'tetra',
@@ -567,20 +626,7 @@ export class RtlSourceManager {
         const bytes = new Uint8Array(event.data);
         if (bytes.length >= 1024) {
           const cfg = this.activeConfig ?? config;
-          const res = computeSpectrumFromCu8(bytes, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
-          callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
-          callbacks.onConstellation(res.constellation);
-          callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
-          callbacks.onMetrics?.({
-            rssiDbm: Number(res.peakDbm.toFixed(1)),
-            noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
-            snrDb: Number(res.snrDb.toFixed(1)),
-            afcHz: res.afcHz,
-            evmPercent: res.evmPercent,
-            phaseErrorDeg: res.phaseErrorDeg,
-            locked: res.locked,
-            audioMode: 'iq_demod',
-          });
+          this.processCu8Frame(bytes, outputBins, cfg, {}, callbacks);
         }
         return;
       }
@@ -595,11 +641,21 @@ export class RtlSourceManager {
             const peak = sorted[sorted.length - 1] ?? -110;
             callbacks.onSpectrum(arr, peak, floor);
           } else if (msg.type === 'metrics' && msg.data && typeof msg.data === 'object') {
-            callbacks.onMetrics?.(msg.data as Partial<LockMetrics>);
+            const data = msg.data as Partial<LockMetrics>;
+            if (data.mcc && !data.countryLabel) {
+              data.countryLabel = getCountryFromMcc(data.mcc);
+            }
+            callbacks.onMetrics?.(data);
           } else if (msg.type === 'timeslots' && Array.isArray(msg.slots)) {
             callbacks.onTimeslots?.(msg.slots as TimeslotState[]);
           } else if (msg.type === 'call' && msg.record && typeof msg.record === 'object') {
             callbacks.onCallEvent?.(msg.record as CallRecord);
+          } else if (msg.type === 'frame' && msg.frame && typeof msg.frame === 'object') {
+            callbacks.onFrames?.([msg.frame as DecodedTetraFrame]);
+          } else if (msg.type === 'frames' && Array.isArray(msg.frames)) {
+            callbacks.onFrames?.(msg.frames as DecodedTetraFrame[]);
+          } else if (msg.type === 'stats' && msg.data && typeof msg.data === 'object') {
+            callbacks.onTetraStats?.(msg.data as TetraEarStats);
           } else if (msg.type === 'constellation' && Array.isArray(msg.points)) {
             callbacks.onConstellation(msg.points as IqSamplePoint[]);
           } else if (msg.type === 'audio') {
@@ -744,8 +800,9 @@ export class RtlSourceManager {
     this.fileOffset = 0;
     this.activeMode = 'iq_file';
     this.activeConfig = config;
+    this.tetraDecoder.reset();
     callbacks.onStatus?.(
-      `Reproduciendo captura real: ${file.name} (${(bytes.length / (1024 * 1024)).toFixed(2)} MB) · Demodulador π/4-DQPSK activo`
+      `Reproduciendo captura real: ${file.name} (${(bytes.length / (1024 * 1024)).toFixed(2)} MB) · Motor TetraEar π/4-DQPSK + Lower MAC activo`
     );
 
     // Match frame size (~100ms chunk scaled cleanly) for smooth playback
@@ -759,22 +816,16 @@ export class RtlSourceManager {
       this.fileOffset += frameSize;
 
       const cfg = this.activeConfig ?? config;
-      const res = computeSpectrumFromCu8(slice, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
-      callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
-      callbacks.onConstellation(res.constellation);
-      callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
-      callbacks.onMetrics?.({
-        rssiDbm: Number(res.peakDbm.toFixed(1)),
-        noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
-        snrDb: Number(res.snrDb.toFixed(1)),
-        afcHz: res.afcHz,
-        evmPercent: res.evmPercent,
-        phaseErrorDeg: res.phaseErrorDeg,
-        carrierLabel: file.name,
-        carrierService: 'Reproducción I/Q (.cu8 / .raw)',
-        locked: res.locked,
-        audioMode: 'iq_demod',
-      });
+      this.processCu8Frame(
+        slice,
+        outputBins,
+        cfg,
+        {
+          carrierLabel: file.name,
+          carrierService: 'Reproducción I/Q TetraEar (.cu8 / .raw)',
+        },
+        callbacks
+      );
     }, 100);
   }
 
@@ -795,6 +846,7 @@ export class RtlSourceManager {
   public async disconnect(): Promise<void> {
     this.usbAbort = true;
     this.activeMode = null;
+    this.tetraDecoder.reset();
 
     if (this.ws) {
       const s = this.ws;

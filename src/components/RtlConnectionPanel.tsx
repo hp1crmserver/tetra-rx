@@ -182,20 +182,30 @@ export const RtlConnectionPanel: React.FC<RtlConnectionPanelProps> = ({
         )}
 
         {config.mode === 'websocket' && (
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <label htmlFor="rtl-ws-url" className="text-xs text-slate-600 dark:text-slate-400">
-              URL puente rtl_tcp / decodificador TETRA (WebSocket)
+              URL puente rtl_tcp / TetraEar-pa (WebSocket)
             </label>
             <input
               id="rtl-ws-url"
               type="text"
               value={config.wsUrl}
               onChange={(e) => onChangeConfig({wsUrl: e.target.value})}
-              placeholder="ws://127.0.0.1:8080/rtl"
+              placeholder="ws://127.0.0.1:8765"
               className="w-full border border-[#DCE3EC] dark:border-[#1E293B] bg-slate-50 dark:bg-[#080C12] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-cyan-600 dark:focus:border-cyan-500 focus:outline-none"
             />
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Acepta tramas binarias IQ uint8 (.cu8) o mensajes JSON con espectro, ranuras TDMA y llamadas.
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => onChangeConfig({wsUrl: 'ws://127.0.0.1:8765'})}
+                className="text-[11px] font-mono text-cyan-700 dark:text-cyan-300 hover:underline cursor-pointer"
+              >
+                Usar puente local TetraEar-pa (ws://127.0.0.1:8765)
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Acepta tramas IQ (.cu8), audio <span className="font-mono">PCM1</span> y JSON del puente{' '}
+              <span className="font-mono">bridge/tetraear_ws_bridge.py</span> (con voz ACELP y tramas TetraEar-pa).
             </p>
           </div>
         )}

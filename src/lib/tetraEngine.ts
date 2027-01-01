@@ -63,6 +63,8 @@ export function createIdleMetrics(frequencyMHz: number, bandwidthKhz = 25): Lock
     modulation: 'π/4-DQPSK',
     bandwidthKhz,
     audioMode: 'none',
+    countryLabel: null,
+    crcRatePercent: null,
   };
 }
 

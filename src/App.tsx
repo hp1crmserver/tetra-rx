@@ -13,10 +13,12 @@ import {RtlConnectionPanel} from './components/RtlConnectionPanel';
 import {SpectrumCanvas} from './components/SpectrumCanvas';
 import {TdmaTrafficPanel} from './components/TdmaTrafficPanel';
 import {TelemetryChart} from './components/TelemetryChart';
+import {TetraEarFramesPanel} from './components/TetraEarFramesPanel';
 import {TetraToolsPanel} from './components/TetraToolsPanel';
 import {TunerPanel} from './components/TunerPanel';
 import {AudioRoutingMethod, audioEngine} from './lib/audioEngine';
 import {rtlSource} from './lib/rtlSource';
+import {createEmptyTetraEarStats} from './lib/tetraEarEngine';
 import {
   TETRA_MAX_FREQ,
   TETRA_MIN_FREQ,
@@ -31,6 +33,7 @@ import {
   AudioDeviceOption,
   AudioOutputDevice,
   CallRecord,
+  DecodedTetraFrame,
   EmergencyAlert,
   IqSamplePoint,
   LockMetrics,
@@ -39,6 +42,7 @@ import {
   RtlDeviceInfo,
   ScanHit,
   TelemetryPoint,
+  TetraEarStats,
   TetraPreset,
   ThemeMode,
   TimeslotState,
@@ -322,6 +326,8 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [calls, setCalls] = useState<CallRecord[]>(() => loadCalls());
   const [alerts, setAlerts] = useState<EmergencyAlert[]>([]);
+  const [decodedFrames, setDecodedFrames] = useState<DecodedTetraFrame[]>([]);
+  const [tetraStats, setTetraStats] = useState<TetraEarStats>(() => createEmptyTetraEarStats());
 
   // Band scanner state (restored from last session)
   const [isScanning, setIsScanning] = useState(false);
@@ -584,6 +590,14 @@ export default function App() {
           setAlarmMuted(false);
         }
       },
+      onFrames: (newFrames: DecodedTetraFrame[]) => {
+        if (newFrames.length > 0) {
+          setDecodedFrames((prev) => [...newFrames.reverse(), ...prev].slice(0, 250));
+        }
+      },
+      onTetraStats: (nextStats: TetraEarStats) => {
+        setTetraStats(nextStats);
+      },
       onStatus: (msg: string) => {
         setRtlStatusMsg(msg);
         setRtlErrorMsg(null);
@@ -600,6 +614,7 @@ export default function App() {
         setMetrics(createIdleMetrics(freqRef.current, rtlConfig.channelBandwidthKhz));
         setTimeslots(createEmptyTimeslots());
         setIqSamples([]);
+        setTetraStats(createEmptyTetraEarStats());
       },
     }),
     [rtlConfig.channelBandwidthKhz, rtlConfig.deEmphasis]
@@ -652,6 +667,7 @@ export default function App() {
     setTimeslots(createEmptyTimeslots());
     setSpectrumData(new Float32Array(SPECTRUM_BINS).fill(-120));
     setIqSamples([]);
+    setTetraStats(createEmptyTetraEarStats());
   };
 
   const handleRequestUsbPair = async () => {
@@ -725,6 +741,7 @@ export default function App() {
       const clamped = clampFrequency(nextFreq);
       setFrequencyMHz(clamped);
       setMetrics((prev) => ({...prev, frequencyMHz: clamped}));
+      rtlSource.setFrequencyMHz(clamped);
       rtlSource.sendControlCommand({
         cmd: 'tune',
         frequencyHz: Math.round((clamped + rtlConfig.freqOffsetMHz) * 1_000_000),
@@ -893,6 +910,8 @@ export default function App() {
     setCalls([]);
     setAlerts([]);
     setTelemetry([]);
+    setDecodedFrames([]);
+    setTetraStats(createEmptyTetraEarStats());
     setLastSavedAt(null);
     setConfirmReset(false);
     setRtlStatusMsg('Sesión restablecida desde cero.');
@@ -1189,6 +1208,16 @@ export default function App() {
                 maxRows={12}
                 title="Registro reciente de llamadas"
               />
+
+              <TetraEarFramesPanel
+                frames={decodedFrames}
+                stats={tetraStats}
+                metrics={metrics}
+                onClearFrames={() => {
+                  setDecodedFrames([]);
+                  setTetraStats(createEmptyTetraEarStats());
+                }}
+              />
             </div>
           </div>
         )}
@@ -1201,6 +1230,7 @@ export default function App() {
               </h1>
               <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                 {frequencyMHz.toFixed(4)} MHz · MCC {metrics.mcc ?? '—'}
+                {metrics.countryLabel ? ` (${metrics.countryLabel})` : ''}
               </span>
             </div>
 
@@ -1209,6 +1239,16 @@ export default function App() {
               locked={metrics.locked}
               frequencyMHz={frequencyMHz}
               expanded
+            />
+
+            <TetraEarFramesPanel
+              frames={decodedFrames}
+              stats={tetraStats}
+              metrics={metrics}
+              onClearFrames={() => {
+                setDecodedFrames([]);
+                setTetraStats(createEmptyTetraEarStats());
+              }}
             />
 
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_340px] gap-5 items-stretch">

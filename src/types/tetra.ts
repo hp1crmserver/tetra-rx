@@ -129,6 +129,47 @@ export interface LockMetrics {
   modulation: string;
   bandwidthKhz: number;
   audioMode: DecodedAudioMode;
+  countryLabel?: string | null;
+  crcRatePercent?: number | null;
+}
+
+export type TetraBlockType = 'SB1' | 'SB2' | 'NDB' | 'SCH_F' | 'BBK';
+
+export interface DecodedTetraFrame {
+  id: string;
+  timestamp: number;
+  blockType: TetraBlockType;
+  crcOk: boolean;
+  scramblingCode: number;
+  mcc: number | null;
+  mnc: number | null;
+  countryLabel: string | null;
+  colorCode: number | null;
+  dlUsage: number | null;
+  isTraffic: boolean;
+  macType: string | null;
+  address: number | null;
+  encrypted: boolean;
+  encryptionAlgorithm: EncryptionType | null;
+  sdsMessage: string | null;
+  lipFormatted: string | null;
+  lipLat: number | null;
+  lipLon: number | null;
+  callType: string | null;
+  sourceSsi: number | null;
+  destSsi: number | null;
+  talkgroupId: number | null;
+}
+
+export interface TetraEarStats {
+  burstsSynced: number;
+  crcPass: number;
+  crcFail: number;
+  clearFrames: number;
+  encryptedFrames: number;
+  sdsCount: number;
+  lipCount: number;
+  voiceFrames: number;
 }
 
 export interface ScanHit {
