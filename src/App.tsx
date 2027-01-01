@@ -9,6 +9,7 @@ import {AudioOutputPanel} from './components/AudioOutputPanel';
 import {CallLogTable} from './components/CallLogTable';
 import {ConstellationCanvas} from './components/ConstellationCanvas';
 import {EmergencyBanner} from './components/EmergencyBanner';
+import {PipelineFlowBar} from './components/PipelineFlowBar';
 import {RtlConnectionPanel} from './components/RtlConnectionPanel';
 import {SpectrumCanvas} from './components/SpectrumCanvas';
 import {TdmaTrafficPanel} from './components/TdmaTrafficPanel';
@@ -16,7 +17,7 @@ import {TelemetryChart} from './components/TelemetryChart';
 import {TetraEarFramesPanel} from './components/TetraEarFramesPanel';
 import {TetraToolsPanel} from './components/TetraToolsPanel';
 import {TunerPanel} from './components/TunerPanel';
-import {AudioRoutingMethod, audioEngine} from './lib/audioEngine';
+import {AudioRoutingMethod, AudioStreamTelemetry, audioEngine} from './lib/audioEngine';
 import {rtlSource} from './lib/rtlSource';
 import {createEmptyTetraEarStats} from './lib/tetraEarEngine';
 import {
@@ -313,6 +314,12 @@ export default function App() {
   const [muted, setMuted] = useState(initialSession.muted);
   const [alarmMuted, setAlarmMuted] = useState(initialSession.alarmMuted);
   const [outputLevel, setOutputLevel] = useState(0);
+  const [audioTelemetry, setAudioTelemetry] = useState<AudioStreamTelemetry>({
+    packetsReceived: 0,
+    lastPacketAt: null,
+    sampleRate: 8000,
+    active: false,
+  });
 
   // Real measurement buffers (completely empty until real RTL source connects)
   const [metrics, setMetrics] = useState<LockMetrics>(() =>
@@ -447,6 +454,9 @@ export default function App() {
         : outRes.devices[0]?.deviceId ?? 'default';
       void audioEngine.setOutputDevice(target).then((res) => {
         setRoutingMethod(res.method);
+        if (res.fallbackToDefault) {
+          setSelectedDeviceId('default');
+        }
       });
       return target;
     });
@@ -488,6 +498,7 @@ export default function App() {
 
     const meterTimer = window.setInterval(() => {
       setOutputLevel(audioEngine.getOutputLevel());
+      setAudioTelemetry(audioEngine.getAudioTelemetry());
     }, 100);
 
     return () => {
@@ -540,9 +551,10 @@ export default function App() {
         setIqSamples(samples);
       },
       onDecodedAudio: (pcm: Float32Array, sampleRate: number) => {
-        // Gate raw IQ discriminator hiss by squelch threshold so quiet channels stay silent
+        // Gate raw IQ discriminator hiss by squelch threshold so quiet channels stay silent;
+        // always play decoded ACELP PCM1 voice frames from WebSocket bridge
         if (peakRef.current >= squelchRef.current || rtlSource.getActiveMode() === 'websocket') {
-          audioEngine.pushDecodedPcm(pcm, sampleRate);
+          audioEngine.pushDecodedPcm(pcm, sampleRate, rtlConfig.channelBandwidthKhz);
         }
       },
       onAudioInputStream: (stream: MediaStream) => {
@@ -622,6 +634,7 @@ export default function App() {
 
   const handleConnectRtl = async () => {
     audioEngine.unlock();
+    audioEngine.resetTelemetry();
     setRtlErrorMsg(null);
     setRtlStatusMsg(null);
     setConnectionState('connecting');
@@ -629,7 +642,7 @@ export default function App() {
 
     try {
       if (rtlConfig.mode === 'webusb') {
-        const info = await rtlSource.connectWebUsb(rtlConfig, cbs, SPECTRUM_BINS);
+        const info = await rtlSource.connectWebUsb(rtlConfig, cbs, SPECTRUM_BINS, frequencyMHz);
         setConnectedUsbDevice(info);
         setConnectionState('connected');
         await refreshRtlDevices();
@@ -658,6 +671,7 @@ export default function App() {
   const handleDisconnectRtl = async () => {
     setIsScanning(false);
     audioEngine.disconnectInputStream();
+    audioEngine.resetTelemetry();
     await rtlSource.disconnect();
     setConnectionState('disconnected');
     setConnectedUsbDevice(null);
@@ -742,6 +756,9 @@ export default function App() {
       setFrequencyMHz(clamped);
       setMetrics((prev) => ({...prev, frequencyMHz: clamped}));
       rtlSource.setFrequencyMHz(clamped);
+      if (rtlSource.getActiveMode()) {
+        audioEngine.unlock();
+      }
       rtlSource.sendControlCommand({
         cmd: 'tune',
         frequencyHz: Math.round((clamped + rtlConfig.freqOffsetMHz) * 1_000_000),
@@ -817,6 +834,9 @@ export default function App() {
     audioEngine.unlock();
     const res = await audioEngine.setOutputDevice(deviceId);
     setRoutingMethod(res.method);
+    if (res.fallbackToDefault) {
+      setSelectedDeviceId('default');
+    }
     const chosen = outputDevices.find((d) => d.deviceId === deviceId)?.label || 'Salida seleccionada';
     setAudioStatusMsg(res.message || `Audio decodificado enrutado a: ${chosen}`);
     window.setTimeout(() => setAudioStatusMsg(null), 4000);
@@ -920,6 +940,8 @@ export default function App() {
   const squelchOpen = metrics.rssiDbm !== null && metrics.rssiDbm >= squelchDbm;
   const activeVoiceCount = timeslots.filter((s) => s.active && s.role !== 'MCCH').length;
   const totalEmergencies = calls.filter((c) => c.type === 'emergency').length;
+  const activeOutputDevice =
+    outputDevices.find((d) => d.deviceId === selectedDeviceId) ?? outputDevices[0];
 
   const navItems: Array<{id: AppView; label: string}> = [
     {id: 'monitor', label: 'Monitor RF'},
@@ -1049,69 +1071,90 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 py-5">
         {view === 'monitor' && (
-          <div className="grid grid-cols-1 lg:grid-cols-[348px_minmax(0,1fr)] gap-5 items-start">
-            {/* Left Sidebar */}
-            <div className="flex flex-col gap-5">
-              <div ref={rtlSectionRef}>
-                <RtlConnectionPanel
-                  config={rtlConfig}
-                  connectionState={connectionState}
-                  statusMessage={rtlStatusMsg}
-                  errorMessage={rtlErrorMsg}
-                  webUsbSupported={webUsbSupported}
-                  authorizedUsbDevices={authorizedUsbDevices}
-                  connectedUsbDevice={connectedUsbDevice}
-                  audioInputDevices={audioInputDevices}
-                  onChangeConfig={handleUpdateRtlConfig}
-                  onConnect={() => void handleConnectRtl()}
-                  onDisconnect={() => void handleDisconnectRtl()}
-                  onRequestUsbPair={() => void handleRequestUsbPair()}
-                  onRefreshDevices={() => void refreshRtlDevices()}
-                  onLoadIqFile={(file) => void handleLoadIqFile(file)}
-                  compact
+          <div>
+            <PipelineFlowBar
+              rtlConfig={rtlConfig}
+              connectionState={connectionState}
+              frequencyMHz={frequencyMHz}
+              metrics={metrics}
+              tetraStats={tetraStats}
+              selectedDevice={activeOutputDevice}
+              routingMethod={routingMethod}
+              audioTelemetry={audioTelemetry}
+              decodedAudioEnabled={decodedAudioEnabled}
+              muted={muted}
+              outputLevel={outputLevel}
+              onFocusRtl={() =>
+                rtlSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'})
+              }
+              onOpenTraffic={() => setView('traffic')}
+              onOpenAudio={() => setView('audio')}
+              onToggleMute={handleToggleMute}
+            />
+            <div className="grid grid-cols-1 lg:grid-cols-[348px_minmax(0,1fr)] gap-5 items-start">
+              {/* Left Sidebar */}
+              <div className="flex flex-col gap-5">
+                <div ref={rtlSectionRef}>
+                  <RtlConnectionPanel
+                    config={rtlConfig}
+                    connectionState={connectionState}
+                    statusMessage={rtlStatusMsg}
+                    errorMessage={rtlErrorMsg}
+                    webUsbSupported={webUsbSupported}
+                    authorizedUsbDevices={authorizedUsbDevices}
+                    connectedUsbDevice={connectedUsbDevice}
+                    audioInputDevices={audioInputDevices}
+                    onChangeConfig={handleUpdateRtlConfig}
+                    onConnect={() => void handleConnectRtl()}
+                    onDisconnect={() => void handleDisconnectRtl()}
+                    onRequestUsbPair={() => void handleRequestUsbPair()}
+                    onRefreshDevices={() => void refreshRtlDevices()}
+                    onLoadIqFile={(file) => void handleLoadIqFile(file)}
+                    compact
+                  />
+                </div>
+
+                <TunerPanel
+                  frequencyMHz={frequencyMHz}
+                  stepMHz={stepMHz}
+                  metrics={metrics}
+                  memories={memories}
+                  onChangeFrequency={handleTuneFrequency}
+                  onChangeStep={setStepMHz}
+                  onAddMemory={handleAddMemory}
+                  onRemoveMemory={handleRemoveMemory}
+                />
+
+                <AudioOutputPanel
+                  devices={outputDevices}
+                  physicalCount={physicalCount}
+                  virtualCount={virtualCount}
+                  selectedDeviceId={selectedDeviceId}
+                  labelsHidden={labelsHidden}
+                  sinkSupported={sinkSupported}
+                  nativePickerSupported={nativePickerSupported}
+                  routingMethod={routingMethod}
+                  audioMode={metrics.audioMode}
+                  audioTelemetry={audioTelemetry}
+                  decodedAudioEnabled={decodedAudioEnabled}
+                  statusMessage={audioStatusMsg}
+                  volume={volume}
+                  squelchDbm={squelchDbm}
+                  muted={muted}
+                  outputLevel={outputLevel}
+                  squelchOpen={squelchOpen}
+                  onSelectDevice={(id) => void handleSelectDevice(id)}
+                  onPickNativeDevice={() => void handlePickNativeOutput()}
+                  onRefreshDevices={() => void refreshAudioDevices(false)}
+                  onRequestLabels={() => void handleRequestDeviceLabels()}
+                  onToggleDecodedAudio={handleToggleDecodedAudio}
+                  onChangeVolume={handleChangeVolume}
+                  onChangeSquelch={setSquelchDbm}
+                  onToggleMute={handleToggleMute}
+                  onTestTone={handleTestTone}
+                  variant="compact"
                 />
               </div>
-
-              <TunerPanel
-                frequencyMHz={frequencyMHz}
-                stepMHz={stepMHz}
-                metrics={metrics}
-                memories={memories}
-                onChangeFrequency={handleTuneFrequency}
-                onChangeStep={setStepMHz}
-                onAddMemory={handleAddMemory}
-                onRemoveMemory={handleRemoveMemory}
-              />
-
-              <AudioOutputPanel
-                devices={outputDevices}
-                physicalCount={physicalCount}
-                virtualCount={virtualCount}
-                selectedDeviceId={selectedDeviceId}
-                labelsHidden={labelsHidden}
-                sinkSupported={sinkSupported}
-                nativePickerSupported={nativePickerSupported}
-                routingMethod={routingMethod}
-                audioMode={metrics.audioMode}
-                decodedAudioEnabled={decodedAudioEnabled}
-                statusMessage={audioStatusMsg}
-                volume={volume}
-                squelchDbm={squelchDbm}
-                muted={muted}
-                outputLevel={outputLevel}
-                squelchOpen={squelchOpen}
-                onSelectDevice={(id) => void handleSelectDevice(id)}
-                onPickNativeDevice={() => void handlePickNativeOutput()}
-                onRefreshDevices={() => void refreshAudioDevices(false)}
-                onRequestLabels={() => void handleRequestDeviceLabels()}
-                onToggleDecodedAudio={handleToggleDecodedAudio}
-                onChangeVolume={handleChangeVolume}
-                onChangeSquelch={setSquelchDbm}
-                onToggleMute={handleToggleMute}
-                onTestTone={handleTestTone}
-                variant="compact"
-              />
-            </div>
 
             {/* Right Main Viewport */}
             <div className="flex flex-col gap-5 min-w-0">
@@ -1219,6 +1262,7 @@ export default function App() {
                 }}
               />
             </div>
+          </div>
           </div>
         )}
 
@@ -1369,6 +1413,7 @@ export default function App() {
               nativePickerSupported={nativePickerSupported}
               routingMethod={routingMethod}
               audioMode={metrics.audioMode}
+              audioTelemetry={audioTelemetry}
               decodedAudioEnabled={decodedAudioEnabled}
               statusMessage={audioStatusMsg}
               volume={volume}

@@ -10,6 +10,7 @@ import {
   TimeslotState,
 } from '../types/tetra';
 import {getCountryFromMcc, TetraEarIqDecoder} from './tetraEarEngine';
+import {Rtl2832uUsbDevice, UsbDeviceLike} from './rtl2832u';
 
 // Known RTL2832U / RTL-SDR USB Vendor & Product IDs
 export const RTL_USB_FILTERS: Array<{vendorId: number; productId?: number}> = [
@@ -24,32 +25,6 @@ export const RTL_USB_FILTERS: Array<{vendorId: number; productId?: number}> = [
   {vendorId: 0x1d19, productId: 0x1101}, // Dexatek DK DVB-T Dongle
   {vendorId: 0x1d19, productId: 0x1104}, // Dexatek DK DVB-T Dongle (Logilink VG0002A)
 ];
-
-type UsbDeviceLike = {
-  vendorId: number;
-  productId: number;
-  productName?: string;
-  manufacturerName?: string;
-  serialNumber?: string;
-  opened: boolean;
-  open: () => Promise<void>;
-  close: () => Promise<void>;
-  selectConfiguration: (configurationValue: number) => Promise<void>;
-  claimInterface: (interfaceNumber: number) => Promise<void>;
-  releaseInterface: (interfaceNumber: number) => Promise<void>;
-  configuration: {configurationValue: number} | null;
-  transferIn: (endpointNumber: number, length: number) => Promise<{data?: DataView; status: string}>;
-  controlTransferOut: (
-    setup: {
-      requestType: 'vendor';
-      recipient: 'device';
-      request: number;
-      value: number;
-      index: number;
-    },
-    data?: BufferSource
-  ) => Promise<{status: string}>;
-};
 
 type NavigatorWithUsb = Navigator & {
   usb?: {
@@ -183,6 +158,7 @@ export function computeSpectrumFromCu8(
   let audioAcc = 0;
   let audioCount = 0;
   let audioOutIdx = 0;
+  let dcMean = 0;
   let deEmphState = 0;
   const deEmphAlpha = deEmphasis ? 0.25 : 1.0;
 
@@ -196,19 +172,22 @@ export function computeSpectrumFromCu8(
       imag[i] = sq * w;
     }
 
-    // Real differential phase discrimination (FM / π/4-DQPSK audio & constellation)
+    // Real differential phase discrimination (FM / π/4-DQPSK audio decimated by phase integral to 16 kHz)
     if (i > 0) {
       const re = si * audioPrevI + sq * audioPrevQ;
       const im = sq * audioPrevI - si * audioPrevQ;
       const dPhi = Math.atan2(im, re);
-      audioAcc += dPhi / Math.PI; // normalize to [-1, 1]
+      audioAcc += dPhi;
       audioCount++;
 
       if (audioCount >= decim && audioOutIdx < outAudioLen) {
-        const raw = audioAcc / audioCount;
+        const integrated = audioAcc / Math.PI;
+        // DC blocker removes carrier AFC offset while preserving voice modulation
+        dcMean = dcMean * 0.96 + integrated * 0.04;
+        const ac = Math.tanh((integrated - dcMean) * 0.85);
         // Single-pole de-emphasis filter for cleaner voice/discriminator audio
-        deEmphState += deEmphAlpha * (raw - deEmphState);
-        audioPcm[audioOutIdx++] = Math.max(-0.95, Math.min(0.95, deEmphState * 0.7));
+        deEmphState += deEmphAlpha * (ac - deEmphState);
+        audioPcm[audioOutIdx++] = Math.max(-0.95, Math.min(0.95, deEmphState * 0.75));
         audioAcc = 0;
         audioCount = 0;
       }
@@ -315,6 +294,8 @@ function decodeBase64Pcm16(b64: string): Float32Array {
 export class RtlSourceManager {
   private ws: WebSocket | null = null;
   private usbDevice: UsbDeviceLike | null = null;
+  private usbTuner: Rtl2832uUsbDevice | null = null;
+  private usbCmdQueue: Promise<void> = Promise.resolve();
   private usbAbort = false;
   private audioCtx: AudioContext | null = null;
   private audioStream: MediaStream | null = null;
@@ -323,6 +304,7 @@ export class RtlSourceManager {
   private fileTimer: number | null = null;
   private fileData: Uint8Array | null = null;
   private fileOffset = 0;
+  private iqPending: Uint8Array = new Uint8Array(0);
   private activeMode: RtlConfig['mode'] | null = null;
   private activeConfig: RtlConfig | null = null;
   private currentFrequencyMHz = 380;
@@ -350,15 +332,73 @@ export class RtlSourceManager {
     return Boolean(this.getUsb());
   }
 
+  private queueUsbCommand(task: (tuner: Rtl2832uUsbDevice) => Promise<void>): void {
+    const tuner = this.usbTuner;
+    if (!tuner || this.activeMode !== 'webusb') return;
+    this.usbCmdQueue = this.usbCmdQueue
+      .then(() => task(tuner))
+      .catch(() => {
+        // ignore transient USB control glitch during rapid tuning
+      });
+  }
+
   public updateActiveConfig(config: RtlConfig): void {
+    const prev = this.activeConfig;
     this.activeConfig = config;
+    if (this.activeMode === 'webusb' && this.usbTuner) {
+      const freqChanged = prev && Math.abs(prev.freqOffsetMHz - config.freqOffsetMHz) > 1e-6;
+      const srChanged = !prev || prev.sampleRateHz !== config.sampleRateHz;
+      const gainChanged = !prev || prev.agc !== config.agc || prev.gainDb !== config.gainDb;
+      const ppmChanged = !prev || prev.ppmError !== config.ppmError;
+      const biasChanged = !prev || prev.biasT !== config.biasT;
+
+      this.queueUsbCommand(async (tuner) => {
+        if (ppmChanged) await tuner.setFreqCorrection(config.ppmError);
+        if (srChanged) await tuner.setSampleRate(config.sampleRateHz);
+        if (gainChanged) await tuner.setGain(config.agc, config.gainDb);
+        if (biasChanged) await tuner.setBiasT(config.biasT);
+        if (freqChanged) {
+          const targetHz = Math.round((this.currentFrequencyMHz + config.freqOffsetMHz) * 1_000_000);
+          await tuner.setCenterFreq(targetHz);
+        }
+      });
+    }
   }
 
   public setFrequencyMHz(freqMHz: number): void {
-    if (Math.abs(freqMHz - this.currentFrequencyMHz) > 0.005) {
+    if (Math.abs(freqMHz - this.currentFrequencyMHz) > 0.0005) {
       this.currentFrequencyMHz = freqMHz;
+      this.iqPending = new Uint8Array(0);
       this.tetraDecoder.reset();
+      if (this.activeMode === 'webusb' && this.usbTuner) {
+        const offset = this.activeConfig?.freqOffsetMHz ?? 0;
+        const targetHz = Math.round((freqMHz + offset) * 1_000_000);
+        this.queueUsbCommand((tuner) => tuner.setCenterFreq(targetHz));
+      }
     }
+  }
+
+  private ingestCu8Chunk(
+    chunk: Uint8Array,
+    outputBins: number,
+    cfg: RtlConfig,
+    baseMetrics: Partial<LockMetrics>,
+    callbacks: RtlFrameCallbacks
+  ): void {
+    const combined = new Uint8Array(this.iqPending.length + chunk.length);
+    combined.set(this.iqPending, 0);
+    combined.set(chunk, this.iqPending.length);
+
+    // Ensure at least ~2 full TETRA bursts fit per analysis window (64 KB @ 1 MSPS, 128 KB @ >=1.8 MSPS)
+    const minBlockBytes = cfg.sampleRateHz >= 1_800_000 ? 131_072 : 65_536;
+    if (combined.length < minBlockBytes) {
+      this.iqPending = combined;
+      return;
+    }
+
+    const evenLen = combined.length & ~1;
+    this.iqPending = new Uint8Array(0);
+    this.processCu8Frame(combined.subarray(0, evenLen), outputBins, cfg, baseMetrics, callbacks);
   }
 
   private processCu8Frame(
@@ -469,7 +509,8 @@ export class RtlSourceManager {
   public async connectWebUsb(
     config: RtlConfig,
     callbacks: RtlFrameCallbacks,
-    outputBins = 256
+    outputBins = 256,
+    initialFrequencyMHz = 380
   ): Promise<RtlDeviceInfo> {
     await this.disconnect();
     const usb = this.getUsb();
@@ -495,9 +536,31 @@ export class RtlSourceManager {
       );
     }
 
+    const tuner = new Rtl2832uUsbDevice(dev);
+    const freqHz = Math.round((initialFrequencyMHz + config.freqOffsetMHz) * 1_000_000);
+    try {
+      await tuner.initialize({
+        frequencyHz: freqHz,
+        sampleRateHz: config.sampleRateHz,
+        agc: config.agc,
+        gainDb: config.gainDb,
+        ppmError: config.ppmError,
+        biasT: config.biasT,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await dev.releaseInterface(0).catch(() => {});
+      await dev.close().catch(() => {});
+      throw new Error(`Fallo al inicializar sintonizador RTL2832U/R820T2 (${msg}).`);
+    }
+
     this.usbDevice = dev;
+    this.usbTuner = tuner;
+    this.usbCmdQueue = Promise.resolve();
     this.activeMode = 'webusb';
     this.activeConfig = config;
+    this.currentFrequencyMHz = initialFrequencyMHz;
+    this.iqPending = new Uint8Array(0);
     this.usbAbort = false;
     this.tetraDecoder.reset();
 
@@ -511,13 +574,13 @@ export class RtlSourceManager {
     };
 
     callbacks.onStatus?.(
-      `RTL2832U conectado por WebUSB (${info.productName}) · Motor TetraEar π/4-DQPSK + Lower MAC activo`
+      `RTL2832U (${tuner.getTunerName()}) sintonizado a ${(freqHz / 1e6).toFixed(4)} MHz · TetraEar π/4-DQPSK activo`
     );
 
     const readLoop = async () => {
       while (!this.usbAbort && this.usbDevice?.opened) {
         try {
-          const result = await this.usbDevice.transferIn(1, 16384);
+          const result = await this.usbDevice.transferIn(1, 65536);
           if (result.status === 'ok' && result.data && result.data.byteLength >= 1024) {
             const bytes = new Uint8Array(
               result.data.buffer,
@@ -525,24 +588,25 @@ export class RtlSourceManager {
               result.data.byteLength
             );
             const cfg = this.activeConfig ?? config;
-            this.processCu8Frame(
+            this.ingestCu8Chunk(
               bytes,
               outputBins,
               cfg,
               {
-                carrierLabel: info.productName,
+                carrierLabel: `${info.productName} (${tuner.getTunerName()})`,
                 carrierService: `WebUSB TetraEar · ${(cfg.sampleRateHz / 1e6).toFixed(3)} MSPS`,
               },
               callbacks
             );
+            await new Promise((r) => setTimeout(r, 4));
           } else {
-            await new Promise((r) => window.setTimeout(r, 40));
+            await new Promise((r) => setTimeout(r, 40));
           }
         } catch (err) {
           if (!this.usbAbort) {
             const msg = err instanceof Error ? err.message : 'Flujo IQ USB interrumpido';
             callbacks.onError?.(
-              `Dispositivo abierto (${info.productName}), pero no se recibieron muestras I/Q (${msg}). Para sintonía y voz ACELP completa use un puente WebSocket/TETRA.`
+              `Dispositivo abierto (${info.productName}), flujo USB detenido (${msg}). Verifique conexión USB o use el puente WebSocket local.`
             );
             break;
           }
@@ -582,7 +646,9 @@ export class RtlSourceManager {
     this.activeMode = 'websocket';
     this.activeConfig = config;
     this.currentFrequencyMHz = frequencyMHz;
+    this.iqPending = new Uint8Array(0);
     this.tetraDecoder.reset();
+    let seenRtlTcpHeader = false;
     callbacks.onStatus?.(`Conectando a ${url}...`);
 
     socket.onopen = () => {
@@ -623,10 +689,25 @@ export class RtlSourceManager {
           return;
         }
 
-        const bytes = new Uint8Array(event.data);
+        let bytes = new Uint8Array(event.data);
+        // Strip standard 12-byte rtl_tcp dongle info header ("RTL0") if present
+        if (
+          !seenRtlTcpHeader &&
+          bytes.length >= 12 &&
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x54 &&
+          bytes[2] === 0x4c &&
+          bytes[3] === 0x30
+        ) {
+          seenRtlTcpHeader = true;
+          bytes = bytes.subarray(12);
+        } else {
+          seenRtlTcpHeader = true;
+        }
+
         if (bytes.length >= 1024) {
           const cfg = this.activeConfig ?? config;
-          this.processCu8Frame(bytes, outputBins, cfg, {}, callbacks);
+          this.ingestCu8Chunk(bytes, outputBins, cfg, {}, callbacks);
         }
         return;
       }
@@ -798,6 +879,7 @@ export class RtlSourceManager {
 
     this.fileData = bytes;
     this.fileOffset = 0;
+    this.iqPending = new Uint8Array(0);
     this.activeMode = 'iq_file';
     this.activeConfig = config;
     this.tetraDecoder.reset();
@@ -805,8 +887,7 @@ export class RtlSourceManager {
       `Reproduciendo captura real: ${file.name} (${(bytes.length / (1024 * 1024)).toFixed(2)} MB) · Motor TetraEar π/4-DQPSK + Lower MAC activo`
     );
 
-    // Match frame size (~100ms chunk scaled cleanly) for smooth playback
-    const frameSize = 16384;
+    const frameSize = config.sampleRateHz >= 1_800_000 ? 131072 : 65536;
     this.fileTimer = window.setInterval(() => {
       if (!this.fileData) return;
       if (this.fileOffset + frameSize > this.fileData.length) {
@@ -846,6 +927,7 @@ export class RtlSourceManager {
   public async disconnect(): Promise<void> {
     this.usbAbort = true;
     this.activeMode = null;
+    this.iqPending = new Uint8Array(0);
     this.tetraDecoder.reset();
 
     if (this.ws) {
@@ -861,6 +943,7 @@ export class RtlSourceManager {
     if (this.usbDevice) {
       const d = this.usbDevice;
       this.usbDevice = null;
+      this.usbTuner = null;
       try {
         if (d.opened) {
           await d.releaseInterface(0).catch(() => {});

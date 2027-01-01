@@ -16,6 +16,13 @@ type MediaDevicesWithSelectOutput = MediaDevices & {
 
 export type AudioRoutingMethod = 'element_setSinkId' | 'context_setSinkId' | 'system_default';
 
+export interface AudioStreamTelemetry {
+  packetsReceived: number;
+  lastPacketAt: number | null;
+  sampleRate: number;
+  active: boolean;
+}
+
 const VIRTUAL_KEYWORDS = [
   'vb-audio',
   'vb-cable',
@@ -138,11 +145,11 @@ class TetraAudioEngine {
   private ctx: SinkableAudioContext | null = null;
   private masterGain: GainNode | null = null;
   private decodedGain: GainNode | null = null;
-  private noiseGain: GainNode | null = null;
+  private decodedHighpass: BiquadFilterNode | null = null;
+  private decodedLowpass: BiquadFilterNode | null = null;
   private analyser: AnalyserNode | null = null;
   private destStreamNode: MediaStreamAudioDestinationNode | null = null;
   private sinkAudioEl: SinkableAudioElement | null = null;
-  private noiseSource: AudioBufferSourceNode | null = null;
   private levelData: Uint8Array<ArrayBuffer> | null = null;
   private inputSource: MediaStreamAudioSourceNode | null = null;
   private inputFilterChain: AudioNode[] = [];
@@ -152,8 +159,10 @@ class TetraAudioEngine {
   private volume = 0.5;
   private muted = false;
   private decodedAudioEnabled = true;
-  private initialized = false;
   private emergencyInterval: number | null = null;
+  private packetsReceived = 0;
+  private lastPacketAt: number | null = null;
+  private lastSampleRate = 8000;
 
   private getMediaDevices(): MediaDevicesWithSelectOutput | null {
     try {
@@ -374,38 +383,21 @@ class TetraAudioEngine {
       this.decodedGain = this.ctx.createGain();
       this.decodedGain.gain.value = this.decodedAudioEnabled ? 1 : 0;
 
-      this.noiseGain = this.ctx.createGain();
-      this.noiseGain.gain.value = 0;
+      // Clean TETRA voice bandpass chain (280 Hz - 3400 Hz) removing DC thumps and high-freq aliasing
+      this.decodedHighpass = this.ctx.createBiquadFilter();
+      this.decodedHighpass.type = 'highpass';
+      this.decodedHighpass.frequency.value = 280;
+
+      this.decodedLowpass = this.ctx.createBiquadFilter();
+      this.decodedLowpass.type = 'lowpass';
+      this.decodedLowpass.frequency.value = 3400;
 
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 128;
       this.levelData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
 
-      // Quiet band-pass RF hiss generator (only enabled when squelch explicitly opened)
-      const bufferSize = this.ctx.sampleRate * 2;
-      const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-      const output = noiseBuffer.getChannelData(0);
-      let b0 = 0;
-      let b1 = 0;
-      for (let i = 0; i < bufferSize; i++) {
-        const white = Math.random() * 2 - 1;
-        b0 = 0.997 * b0 + white * 0.029;
-        b1 = 0.985 * b1 + white * 0.032;
-        output[i] = (b0 + b1 + white * 0.14) * 0.5;
-      }
-
-      this.noiseSource = this.ctx.createBufferSource();
-      this.noiseSource.buffer = noiseBuffer;
-      this.noiseSource.loop = true;
-
-      const bandpass = this.ctx.createBiquadFilter();
-      bandpass.type = 'bandpass';
-      bandpass.frequency.value = 1450;
-      bandpass.Q.value = 0.9;
-
-      this.noiseSource.connect(bandpass);
-      bandpass.connect(this.noiseGain);
-      this.noiseGain.connect(this.masterGain);
+      this.decodedHighpass.connect(this.decodedLowpass);
+      this.decodedLowpass.connect(this.decodedGain);
       this.decodedGain.connect(this.masterGain);
       this.masterGain.connect(this.analyser);
 
@@ -421,23 +413,25 @@ class TetraAudioEngine {
         probe.srcObject = this.destStreamNode.stream;
         this.routingMethod = 'element_setSinkId';
         if (this.currentSinkId && this.currentSinkId !== 'default') {
-          probe.setSinkId(this.currentSinkId).catch(() => {});
+          probe.setSinkId(this.currentSinkId).catch(() => {
+            this.currentSinkId = 'default';
+          });
         }
         probe.play().catch(() => {});
       } else if (typeof this.ctx.setSinkId === 'function') {
         this.analyser.connect(this.ctx.destination);
         this.routingMethod = 'context_setSinkId';
         if (this.currentSinkId && this.currentSinkId !== 'default') {
-          this.ctx.setSinkId(this.currentSinkId).catch(() => {});
+          this.ctx.setSinkId(this.currentSinkId).catch(() => {
+            this.currentSinkId = 'default';
+          });
         }
       } else {
         this.analyser.connect(this.ctx.destination);
         this.routingMethod = 'system_default';
       }
 
-      this.noiseSource.start();
       this.nextPcmTime = this.ctx.currentTime + 0.04;
-      this.initialized = true;
     }
 
     if (this.ctx.state === 'suspended') {
@@ -448,13 +442,14 @@ class TetraAudioEngine {
 
   public async setOutputDevice(
     deviceId: string
-  ): Promise<{ok: boolean; method: AudioRoutingMethod; message?: string}> {
-    this.currentSinkId = deviceId || 'default';
+  ): Promise<{ok: boolean; method: AudioRoutingMethod; fallbackToDefault?: boolean; message?: string}> {
+    const requestedId = deviceId || 'default';
+    this.currentSinkId = requestedId;
     this.ensureContext();
 
     if (this.sinkAudioEl && typeof this.sinkAudioEl.setSinkId === 'function') {
       try {
-        await this.sinkAudioEl.setSinkId(this.currentSinkId);
+        await this.sinkAudioEl.setSinkId(requestedId);
         if (this.sinkAudioEl.paused) {
           this.sinkAudioEl.play().catch(() => {});
         }
@@ -462,6 +457,16 @@ class TetraAudioEngine {
         return {ok: true, method: this.routingMethod};
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
+        if (requestedId !== 'default') {
+          this.currentSinkId = 'default';
+          await this.sinkAudioEl.setSinkId('default').catch(() => {});
+          return {
+            ok: false,
+            fallbackToDefault: true,
+            method: this.routingMethod,
+            message: `Dispositivo anterior no disponible (${msg || 'desconectado'}); restaurada salida predeterminada.`,
+          };
+        }
         return {
           ok: false,
           method: this.routingMethod,
@@ -472,12 +477,17 @@ class TetraAudioEngine {
 
     if (this.ctx && typeof this.ctx.setSinkId === 'function') {
       try {
-        await this.ctx.setSinkId(this.currentSinkId);
+        await this.ctx.setSinkId(requestedId);
         this.routingMethod = 'context_setSinkId';
         return {ok: true, method: this.routingMethod};
       } catch {
+        if (requestedId !== 'default') {
+          this.currentSinkId = 'default';
+          await this.ctx.setSinkId('default').catch(() => {});
+        }
         return {
           ok: false,
+          fallbackToDefault: requestedId !== 'default',
           method: this.routingMethod,
           message: 'El navegador bloqueó el cambio directo de salida de audio.',
         };
@@ -525,23 +535,31 @@ class TetraAudioEngine {
 
   /**
    * Streams real decoded PCM audio frames (from WebSocket TETRA voice decoder or IQ demodulator)
-   * directly into the selected Windows audio output device via setSinkId.
+   * through the voice bandpass filter directly into the selected Windows audio output device via setSinkId.
    */
-  public pushDecodedPcm(samples: Float32Array, sampleRate: number): void {
+  public pushDecodedPcm(samples: Float32Array, sampleRate: number, channelBandwidthKhz = 25): void {
     if (!this.decodedAudioEnabled || this.muted || samples.length === 0) return;
     const ctx = this.ensureContext();
-    if (!ctx || !this.decodedGain) return;
+    const targetNode = this.decodedHighpass ?? this.decodedGain;
+    if (!ctx || !targetNode) return;
+    if (this.decodedLowpass) {
+      this.decodedLowpass.frequency.value = channelBandwidthKhz === 12.5 ? 2800 : 3400;
+    }
     if (this.sinkAudioEl?.paused) {
       this.sinkAudioEl.play().catch(() => {});
     }
 
     const safeRate = Math.max(4000, Math.min(96000, Math.round(sampleRate || 8000)));
+    this.packetsReceived++;
+    this.lastPacketAt = Date.now();
+    this.lastSampleRate = safeRate;
+
     const buffer = ctx.createBuffer(1, samples.length, safeRate);
     buffer.getChannelData(0).set(samples);
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
-    src.connect(this.decodedGain);
+    src.connect(targetNode);
 
     const now = ctx.currentTime;
     // Keep jitter buffer tight (20ms–250ms) so live radio stays low-latency
@@ -586,6 +604,8 @@ class TetraAudioEngine {
 
     this.inputSource = src;
     this.inputFilterChain = [highpass, lowpass, deEmph];
+    this.lastSampleRate = ctx.sampleRate || 48000;
+    this.lastPacketAt = Date.now();
     if (this.sinkAudioEl?.paused) {
       this.sinkAudioEl.play().catch(() => {});
     }
@@ -602,20 +622,20 @@ class TetraAudioEngine {
     this.inputFilterChain = [];
   }
 
-  public updateSquelchAudio(squelchOpen: boolean, locked: boolean, activeVoice: boolean): void {
-    if (!this.initialized || !this.ctx || !this.noiseGain) return;
-    if (this.muted || !squelchOpen) {
-      this.noiseGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
-      return;
-    }
+  public getAudioTelemetry(): AudioStreamTelemetry {
+    const now = Date.now();
+    const isPcmRecent = this.lastPacketAt !== null && now - this.lastPacketAt < 1500;
+    return {
+      packetsReceived: this.packetsReceived,
+      lastPacketAt: this.lastPacketAt,
+      sampleRate: this.lastSampleRate,
+      active: Boolean(this.inputSource || isPcmRecent),
+    };
+  }
 
-    if (locked && activeVoice) {
-      this.noiseGain.gain.setTargetAtTime(0.015, this.ctx.currentTime, 0.06);
-    } else if (locked) {
-      this.noiseGain.gain.setTargetAtTime(0.005, this.ctx.currentTime, 0.06);
-    } else {
-      this.noiseGain.gain.setTargetAtTime(0.03, this.ctx.currentTime, 0.06);
-    }
+  public resetTelemetry(): void {
+    this.packetsReceived = 0;
+    this.lastPacketAt = null;
   }
 
   public playTestTone(): void {
@@ -707,11 +727,6 @@ class TetraAudioEngine {
   public dispose(): void {
     this.stopEmergencyChimeLoop();
     this.disconnectInputStream();
-    try {
-      this.noiseSource?.stop();
-    } catch {
-      // ignore
-    }
     if (this.sinkAudioEl) {
       try {
         this.sinkAudioEl.pause();
@@ -724,7 +739,12 @@ class TetraAudioEngine {
     }
     this.ctx?.close().catch(() => {});
     this.ctx = null;
-    this.initialized = false;
+    this.decodedHighpass = null;
+    this.decodedLowpass = null;
+    this.decodedGain = null;
+    this.masterGain = null;
+    this.analyser = null;
+    this.destStreamNode = null;
   }
 }
 

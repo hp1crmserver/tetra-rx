@@ -172,6 +172,8 @@ async def run_bridge(args: argparse.Namespace) -> None:
                             state["gain"] = float(cmd["gainDb"])
                         if cmd.get("ppmError") is not None:
                             state["ppm"] = int(round(float(cmd["ppmError"])))
+                        if "biasT" in cmd:
+                            state["bias_t"] = bool(cmd.get("biasT"))
                         state["reconfigure"] = True
                     elif ctype == "tune" and cmd.get("frequencyHz"):
                         state["freq_hz"] = int(cmd["frequencyHz"])
@@ -197,15 +199,27 @@ async def run_bridge(args: argparse.Namespace) -> None:
                     rtl = None
                     await asyncio.sleep(2.0)
                     continue
+                if state["ppm"] != 0 and getattr(rtl, "sdr", None) is not None:
+                    try:
+                        rtl.sdr.freq_correction = state["ppm"]
+                    except Exception:
+                        pass
                 processor = SignalProcessor(sample_rate=rtl.sample_rate)
                 state["reconfigure"] = False
 
-            if state["reconfigure"] and rtl and rtl.sdr:
+            if state["reconfigure"] and rtl and getattr(rtl, "sdr", None) is not None:
                 try:
-                    rtl.sdr.center_freq = state["freq_hz"]
+                    if getattr(rtl, "frequency", None) != state["freq_hz"]:
+                        rtl.set_frequency(state["freq_hz"])
+                    if getattr(rtl, "sample_rate", None) != state["sample_rate"]:
+                        rtl.sdr.sample_rate = state["sample_rate"]
+                        rtl.sample_rate = state["sample_rate"]
+                        processor = SignalProcessor(sample_rate=state["sample_rate"])
                     rtl.sdr.gain = state["gain"]
                     if state["ppm"] != 0:
                         rtl.sdr.freq_correction = state["ppm"]
+                    if state.get("bias_t") is not None and hasattr(rtl.sdr, "set_bias_tee"):
+                        rtl.sdr.set_bias_tee(bool(state["bias_t"]))
                 except Exception as exc:
                     print(f"[TetraEar Bridge] Error reconfigurando SDR: {exc}")
                 state["reconfigure"] = False

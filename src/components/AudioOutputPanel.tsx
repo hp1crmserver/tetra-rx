@@ -1,6 +1,6 @@
 import React from 'react';
 import {Headphones, MonitorSpeaker, RefreshCw, ShieldCheck, Volume2, VolumeX} from 'lucide-react';
-import {AudioRoutingMethod, getAudioCategoryLabel} from '../lib/audioEngine';
+import {AudioRoutingMethod, AudioStreamTelemetry, getAudioCategoryLabel} from '../lib/audioEngine';
 import {AudioOutputDevice, DecodedAudioMode} from '../types/tetra';
 
 interface AudioOutputPanelProps {
@@ -13,6 +13,7 @@ interface AudioOutputPanelProps {
   nativePickerSupported: boolean;
   routingMethod: AudioRoutingMethod;
   audioMode: DecodedAudioMode;
+  audioTelemetry?: AudioStreamTelemetry;
   decodedAudioEnabled: boolean;
   statusMessage: string | null;
   volume: number;
@@ -55,6 +56,7 @@ export const AudioOutputPanel: React.FC<AudioOutputPanelProps> = ({
   nativePickerSupported,
   routingMethod,
   audioMode,
+  audioTelemetry,
   decodedAudioEnabled,
   statusMessage,
   volume,
@@ -175,6 +177,9 @@ export const AudioOutputPanel: React.FC<AudioOutputPanelProps> = ({
             <span>Fuente activa:</span>
             <span className="text-cyan-700 dark:text-cyan-300 truncate ml-2">
               {AUDIO_MODE_LABELS[audioMode]}
+              {audioTelemetry && audioTelemetry.packetsReceived > 0
+                ? ` · ${audioTelemetry.packetsReceived} tramas (${Math.round(audioTelemetry.sampleRate / 1000)} kHz)`
+                : ''}
             </span>
           </div>
 
