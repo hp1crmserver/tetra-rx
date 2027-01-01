@@ -1,0 +1,6 @@
+{
+  "name": "TETRA RX",
+  "description": "Dashboard decodificador de señal de radio TETRA con espectro y cascada en tiempo real, alertas de llamadas de emergencia, sintonizador manual, detección de salidas de audio, panel de tráfico TDMA y registro detallado de llamadas.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

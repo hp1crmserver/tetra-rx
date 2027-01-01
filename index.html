@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="es" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TETRA RX v1.0 — Decodificador de señal de radio</title>
+    <meta
+      name="description"
+      content="Dashboard decodificador de señal de radio TETRA v1.0 con conexión a RTL-SDR (WebUSB, WebSocket/rtl_tcp, entrada I/Q y archivos), demodulación π/4-DQPSK, espectro y cascada en tiempo real, detección completa de salidas de audio físicas y virtuales y registro CSV."
+    />
+    <meta property="og:title" content="TETRA RX v1.0 — Decodificador de señal de radio" />
+    <meta
+      property="og:description"
+      content="Monitor de espectro RF, conexión RTL-SDR, demodulación TETRA, tráfico TDMA de 4 ranuras y registro detallado de llamadas."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#080C12" />
+    <link rel="icon" type="image/svg+xml" href="%BASE_URL%favicon.svg" />
+    <link rel="apple-touch-icon" href="%BASE_URL%favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F4F6F9] dark:bg-[#080C12] text-slate-900 dark:text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-900 dark:selection:text-cyan-100">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

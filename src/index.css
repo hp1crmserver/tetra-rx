@@ -1,0 +1,122 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --bg-canvas: #f4f6f9;
+    --bg-panel: #ffffff;
+    --bg-panel-alt: #f8fafc;
+    --border-hairline: #dce3ec;
+    --text-primary: #0f172a;
+  }
+
+  html.dark {
+    color-scheme: dark;
+    --bg-canvas: #080c12;
+    --bg-panel: #0f1622;
+    --bg-panel-alt: #0b111a;
+    --border-hairline: #1e293b;
+    --text-primary: #e2e8f0;
+  }
+
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+}
+
+/* Precision hairline scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #1e293b;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+/* Custom precision range slider */
+input[type="range"].rf-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #e2e8f0;
+  height: 4px;
+  border-radius: 2px;
+  outline: none;
+}
+
+html.dark input[type="range"].rf-slider {
+  background: #162030;
+}
+
+input[type="range"].rf-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #0891b2;
+  border: 1px solid #0e7490;
+  cursor: pointer;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html.dark input[type="range"].rf-slider::-webkit-slider-thumb {
+  background: #06b6d4;
+  border: 1px solid #67e8f9;
+}
+
+input[type="range"].rf-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].rf-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #0891b2;
+  border: 1px solid #0e7490;
+  cursor: pointer;
+}
+
+html.dark input[type="range"].rf-slider::-moz-range-thumb {
+  background: #06b6d4;
+  border: 1px solid #67e8f9;
+}
+
+input[type="range"].rf-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(8, 145, 178, 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

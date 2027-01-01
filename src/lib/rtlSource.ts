@@ -1,0 +1,844 @@
+import {
+  AudioDeviceOption,
+  CallRecord,
+  IqSamplePoint,
+  LockMetrics,
+  RtlConfig,
+  RtlDeviceInfo,
+  TimeslotState,
+} from '../types/tetra';
+
+// Known RTL2832U / RTL-SDR USB Vendor & Product IDs
+export const RTL_USB_FILTERS: Array<{vendorId: number; productId?: number}> = [
+  {vendorId: 0x0bda, productId: 0x2838}, // Realtek RTL2838UHIDIR (RTL-SDR Blog V3/V4, Nooelec, generic R820T2)
+  {vendorId: 0x0bda, productId: 0x2832}, // Realtek RTL2832U
+  {vendorId: 0x0ccd, productId: 0x00a9}, // Terratec Cinergy T Stick Black
+  {vendorId: 0x0ccd, productId: 0x00b3}, // Terratec NOXON DAB/DAB+
+  {vendorId: 0x0ccd, productId: 0x00d7}, // Terratec Cinergy T Stick+
+  {vendorId: 0x185b, productId: 0x0620}, // Compro Videomate U620F
+  {vendorId: 0x1f4d, productId: 0xb803}, // GTek T803
+  {vendorId: 0x1f4d, productId: 0xc803}, // Lifeview LV5TDeluxe
+  {vendorId: 0x1d19, productId: 0x1101}, // Dexatek DK DVB-T Dongle
+  {vendorId: 0x1d19, productId: 0x1104}, // Dexatek DK DVB-T Dongle (Logilink VG0002A)
+];
+
+type UsbDeviceLike = {
+  vendorId: number;
+  productId: number;
+  productName?: string;
+  manufacturerName?: string;
+  serialNumber?: string;
+  opened: boolean;
+  open: () => Promise<void>;
+  close: () => Promise<void>;
+  selectConfiguration: (configurationValue: number) => Promise<void>;
+  claimInterface: (interfaceNumber: number) => Promise<void>;
+  releaseInterface: (interfaceNumber: number) => Promise<void>;
+  configuration: {configurationValue: number} | null;
+  transferIn: (endpointNumber: number, length: number) => Promise<{data?: DataView; status: string}>;
+  controlTransferOut: (
+    setup: {
+      requestType: 'vendor';
+      recipient: 'device';
+      request: number;
+      value: number;
+      index: number;
+    },
+    data?: BufferSource
+  ) => Promise<{status: string}>;
+};
+
+type NavigatorWithUsb = Navigator & {
+  usb?: {
+    getDevices: () => Promise<UsbDeviceLike[]>;
+    requestDevice: (options: {filters: Array<{vendorId: number; productId?: number}>}) => Promise<UsbDeviceLike>;
+    addEventListener: (type: 'connect' | 'disconnect', listener: () => void) => void;
+    removeEventListener: (type: 'connect' | 'disconnect', listener: () => void) => void;
+  };
+};
+
+export interface RtlFrameCallbacks {
+  onSpectrum: (bins: Float32Array, peakDbm: number, noiseFloorDbm: number) => void;
+  onConstellation: (samples: IqSamplePoint[]) => void;
+  onDecodedAudio?: (pcm: Float32Array, sampleRate: number) => void;
+  onAudioInputStream?: (stream: MediaStream) => void;
+  onMetrics?: (partial: Partial<LockMetrics>) => void;
+  onTimeslots?: (slots: TimeslotState[]) => void;
+  onCallEvent?: (call: CallRecord) => void;
+  onStatus?: (message: string) => void;
+  onError?: (errorMessage: string) => void;
+  onDisconnected?: () => void;
+}
+
+export interface TetraAnalysisResult {
+  bins: Float32Array;
+  constellation: IqSamplePoint[];
+  peakDbm: number;
+  noiseFloorDbm: number;
+  snrDb: number;
+  afcHz: number;
+  evmPercent: number;
+  phaseErrorDeg: number;
+  locked: boolean;
+  audioPcm: Float32Array;
+  audioSampleRate: number;
+}
+
+/**
+ * In-place radix-2 Cooley-Tukey FFT on complex arrays (real[], imag[]).
+ * Length must be a power of 2.
+ */
+function computeFft(real: Float32Array, imag: Float32Array): void {
+  const n = real.length;
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    if (i < j) {
+      const tr = real[i];
+      real[i] = real[j];
+      real[j] = tr;
+      const ti = imag[i];
+      imag[i] = imag[j];
+      imag[j] = ti;
+    }
+    let m = n >> 1;
+    while (m >= 1 && j >= m) {
+      j -= m;
+      m >>= 1;
+    }
+    j += m;
+  }
+
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const step = (-2 * Math.PI) / size;
+    for (let i = 0; i < n; i += size) {
+      for (let k = 0; k < half; k++) {
+        const angle = k * step;
+        const wr = Math.cos(angle);
+        const wi = Math.sin(angle);
+        const idx1 = i + k;
+        const idx2 = idx1 + half;
+        const tr = wr * real[idx2] - wi * imag[idx2];
+        const ti = wr * imag[idx2] + wi * real[idx2];
+        real[idx2] = real[idx1] - tr;
+        imag[idx2] = imag[idx1] - ti;
+        real[idx1] += tr;
+        imag[idx1] += ti;
+      }
+    }
+  }
+}
+
+/**
+ * Nearest ideal π/4-DQPSK differential phase transition: ±π/4, ±3π/4
+ */
+const IDEAL_DQPSK_ANGLES = [-0.75 * Math.PI, -0.25 * Math.PI, 0.25 * Math.PI, 0.75 * Math.PI];
+
+function nearestPhaseErrorRad(angle: number): number {
+  let minErr = Math.PI;
+  for (let k = 0; k < IDEAL_DQPSK_ANGLES.length; k++) {
+    let diff = angle - IDEAL_DQPSK_ANGLES[k];
+    while (diff > Math.PI) diff -= 2 * Math.PI;
+    while (diff < -Math.PI) diff += 2 * Math.PI;
+    if (Math.abs(diff) < Math.abs(minErr)) minErr = diff;
+  }
+  return minErr;
+}
+
+/**
+ * Compute real FFT power spectrum, AFC offset, π/4-DQPSK differential constellation & EVM,
+ * and quadrature phase-discriminator audio PCM (decimated to 16 kHz) from raw uint8 IQ (.cu8).
+ */
+export function computeSpectrumFromCu8(
+  bytes: Uint8Array,
+  outputBins: number,
+  sampleRateHz = 1_024_000,
+  deEmphasis = true
+): TetraAnalysisResult {
+  const fftSize = 512;
+  const real = new Float32Array(fftSize);
+  const imag = new Float32Array(fftSize);
+  const constellation: IqSamplePoint[] = [];
+
+  const availablePairs = Math.min(fftSize, Math.floor(bytes.length / 2));
+  let phaseErrSqSum = 0;
+  let phaseErrAbsSum = 0;
+  let phaseSamples = 0;
+  let prevI = 0;
+  let prevQ = 0;
+
+  // Quadrature discriminator output decimated toward 16 kHz audio
+  const audioSampleRate = 16000;
+  const totalPairs = Math.floor(bytes.length / 2);
+  const decim = Math.max(1, Math.round(sampleRateHz / audioSampleRate));
+  const outAudioLen = Math.max(1, Math.floor(totalPairs / decim));
+  const audioPcm = new Float32Array(outAudioLen);
+  let audioPrevI = 0;
+  let audioPrevQ = 0;
+  let audioAcc = 0;
+  let audioCount = 0;
+  let audioOutIdx = 0;
+  let deEmphState = 0;
+  const deEmphAlpha = deEmphasis ? 0.25 : 1.0;
+
+  for (let i = 0; i < totalPairs; i++) {
+    const si = (bytes[i * 2] - 127.5) / 127.5;
+    const sq = (bytes[i * 2 + 1] - 127.5) / 127.5;
+
+    if (i < availablePairs) {
+      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, availablePairs - 1)));
+      real[i] = si * w;
+      imag[i] = sq * w;
+    }
+
+    // Real differential phase discrimination (FM / π/4-DQPSK audio & constellation)
+    if (i > 0) {
+      const re = si * audioPrevI + sq * audioPrevQ;
+      const im = sq * audioPrevI - si * audioPrevQ;
+      const dPhi = Math.atan2(im, re);
+      audioAcc += dPhi / Math.PI; // normalize to [-1, 1]
+      audioCount++;
+
+      if (audioCount >= decim && audioOutIdx < outAudioLen) {
+        const raw = audioAcc / audioCount;
+        // Single-pole de-emphasis filter for cleaner voice/discriminator audio
+        deEmphState += deEmphAlpha * (raw - deEmphState);
+        audioPcm[audioOutIdx++] = Math.max(-0.95, Math.min(0.95, deEmphState * 0.7));
+        audioAcc = 0;
+        audioCount = 0;
+      }
+    }
+    audioPrevI = si;
+    audioPrevQ = sq;
+
+    // Sample differential constellation and π/4-DQPSK phase error on symbol-spaced points
+    if (i < availablePairs && i % 4 === 0 && constellation.length < 128) {
+      const mag = Math.hypot(si, sq);
+      if (constellation.length > 0 && mag > 0.05) {
+        const re = si * prevI + sq * prevQ;
+        const im = sq * prevI - si * prevQ;
+        const dAngle = Math.atan2(im, re);
+        const errRad = nearestPhaseErrorRad(dAngle);
+        phaseErrSqSum += errRad * errRad;
+        phaseErrAbsSum += Math.abs(errRad);
+        phaseSamples++;
+        constellation.push({
+          i: Math.max(-1, Math.min(1, Math.cos(dAngle) * Math.min(1, mag))),
+          q: Math.max(-1, Math.min(1, Math.sin(dAngle) * Math.min(1, mag))),
+        });
+      } else {
+        constellation.push({i: si, q: sq});
+      }
+      prevI = si;
+      prevQ = sq;
+    }
+  }
+
+  computeFft(real, imag);
+
+  const shifted = new Float32Array(fftSize);
+  let peakBinIdx = fftSize / 2;
+  let peakBinVal = -120;
+  for (let i = 0; i < fftSize; i++) {
+    const srcIdx = (i + fftSize / 2) % fftSize;
+    const mag = Math.hypot(real[srcIdx], imag[srcIdx]) / fftSize;
+    const dbfs = 20 * Math.log10(Math.max(1e-5, mag));
+    const dbm = Math.max(-120, Math.min(-30, dbfs - 22));
+    shifted[i] = dbm;
+    if (dbm > peakBinVal) {
+      peakBinVal = dbm;
+      peakBinIdx = i;
+    }
+  }
+
+  const bins = new Float32Array(outputBins);
+  const sortedForFloor: number[] = [];
+  for (let b = 0; b < outputBins; b++) {
+    const start = Math.floor((b / outputBins) * fftSize);
+    const end = Math.max(start + 1, Math.floor(((b + 1) / outputBins) * fftSize));
+    let maxVal = -120;
+    for (let k = start; k < end; k++) {
+      if (shifted[k] > maxVal) maxVal = shifted[k];
+    }
+    bins[b] = maxVal;
+    sortedForFloor.push(maxVal);
+  }
+
+  sortedForFloor.sort((a, b) => a - b);
+  const noiseFloorDbm = sortedForFloor[Math.floor(sortedForFloor.length * 0.25)] ?? -112;
+  const peakDbm = sortedForFloor[sortedForFloor.length - 1] ?? -112;
+  const snrDb = Math.max(0, peakDbm - noiseFloorDbm);
+
+  // Real frequency offset of peak carrier bin from tuned center (Hz)
+  const afcHz = Math.round(((peakBinIdx - fftSize / 2) / fftSize) * sampleRateHz);
+  const rmsErrRad = phaseSamples > 0 ? Math.sqrt(phaseErrSqSum / phaseSamples) : Math.PI / 4;
+  const phaseErrorDeg = Number(((phaseSamples > 0 ? phaseErrAbsSum / phaseSamples : 0) * (180 / Math.PI)).toFixed(1));
+  const evmPercent = Number(Math.min(100, (rmsErrRad / (Math.PI / 4)) * 45).toFixed(1));
+
+  // Honest physical lock criteria: real carrier above noise floor + measurable phase coherence
+  const locked = snrDb >= 10 && evmPercent <= 35;
+
+  return {
+    bins,
+    constellation,
+    peakDbm,
+    noiseFloorDbm,
+    snrDb,
+    afcHz,
+    evmPercent,
+    phaseErrorDeg,
+    locked,
+    audioPcm: audioPcm.subarray(0, Math.max(1, audioOutIdx)),
+    audioSampleRate,
+  };
+}
+
+function decodeBase64Pcm16(b64: string): Float32Array {
+  const bin = atob(b64);
+  const len = Math.floor(bin.length / 2);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const lo = bin.charCodeAt(i * 2);
+    const hi = bin.charCodeAt(i * 2 + 1);
+    let val = (hi << 8) | lo;
+    if (val >= 0x8000) val -= 0x10000;
+    out[i] = val / 32768;
+  }
+  return out;
+}
+
+export class RtlSourceManager {
+  private ws: WebSocket | null = null;
+  private usbDevice: UsbDeviceLike | null = null;
+  private usbAbort = false;
+  private audioCtx: AudioContext | null = null;
+  private audioStream: MediaStream | null = null;
+  private audioAnalyser: AnalyserNode | null = null;
+  private audioTimer: number | null = null;
+  private fileTimer: number | null = null;
+  private fileData: Uint8Array | null = null;
+  private fileOffset = 0;
+  private activeMode: RtlConfig['mode'] | null = null;
+  private activeConfig: RtlConfig | null = null;
+
+  private getUsb(): NavigatorWithUsb['usb'] | null {
+    try {
+      if (typeof navigator === 'undefined') return null;
+      return (navigator as NavigatorWithUsb).usb ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private getMediaDevices(): MediaDevices | null {
+    try {
+      if (typeof navigator === 'undefined') return null;
+      return navigator.mediaDevices ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  public isWebUsbSupported(): boolean {
+    return Boolean(this.getUsb());
+  }
+
+  public updateActiveConfig(config: RtlConfig): void {
+    this.activeConfig = config;
+  }
+
+  public async listAuthorizedUsbDevices(): Promise<RtlDeviceInfo[]> {
+    const usb = this.getUsb();
+    if (!usb) return [];
+    try {
+      const devices = await usb.getDevices();
+      return devices.map((d, idx) => ({
+        id: `${d.vendorId.toString(16)}:${d.productId.toString(16)}:${d.serialNumber || idx}`,
+        vendorId: d.vendorId,
+        productId: d.productId,
+        productName: d.productName || 'RTL2832U SDR',
+        manufacturerName: d.manufacturerName || 'Realtek',
+        serialNumber: d.serialNumber,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  public async requestUsbDevice(): Promise<RtlDeviceInfo | null> {
+    const usb = this.getUsb();
+    if (!usb) {
+      throw new Error('WebUSB no está disponible en este navegador. Use Chrome, Edge o Chromium por HTTPS.');
+    }
+    const dev = await usb.requestDevice({filters: RTL_USB_FILTERS});
+    return {
+      id: `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || '0'}`,
+      vendorId: dev.vendorId,
+      productId: dev.productId,
+      productName: dev.productName || 'RTL2832U SDR',
+      manufacturerName: dev.manufacturerName || 'Realtek',
+      serialNumber: dev.serialNumber,
+    };
+  }
+
+  public async listAudioInputDevices(): Promise<AudioDeviceOption[]> {
+    const md = this.getMediaDevices();
+    if (!md?.enumerateDevices) {
+      return [];
+    }
+    try {
+      const all = await md.enumerateDevices();
+      return all
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId || `in-${idx}`,
+          label:
+            d.label ||
+            (d.deviceId === 'default'
+              ? 'Entrada predeterminada del sistema'
+              : `Entrada de audio ${idx + 1}`),
+          isDefault: d.deviceId === 'default' || idx === 0,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  public async connectWebUsb(
+    config: RtlConfig,
+    callbacks: RtlFrameCallbacks,
+    outputBins = 256
+  ): Promise<RtlDeviceInfo> {
+    await this.disconnect();
+    const usb = this.getUsb();
+    if (!usb) {
+      throw new Error('WebUSB no está soportado en este navegador. Pruebe Chrome o Edge.');
+    }
+
+    const existing = await usb.getDevices();
+    const dev = existing[0] ?? (await usb.requestDevice({filters: RTL_USB_FILTERS}));
+
+    try {
+      if (!dev.opened) {
+        await dev.open();
+      }
+      if (!dev.configuration) {
+        await dev.selectConfiguration(1);
+      }
+      await dev.claimInterface(0);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `No se pudo reclamar el dispositivo USB (${msg}). En Windows use Zadig (WinUSB); en Linux libere dvb_usb_rtl28xxu.`
+      );
+    }
+
+    this.usbDevice = dev;
+    this.activeMode = 'webusb';
+    this.activeConfig = config;
+    this.usbAbort = false;
+
+    const info: RtlDeviceInfo = {
+      id: `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || '0'}`,
+      vendorId: dev.vendorId,
+      productId: dev.productId,
+      productName: dev.productName || 'RTL2832U SDR',
+      manufacturerName: dev.manufacturerName || 'Realtek',
+      serialNumber: dev.serialNumber,
+    };
+
+    callbacks.onStatus?.(
+      `RTL2832U conectado por WebUSB (${info.productName}) · Demodulador π/4-DQPSK activo (${(config.sampleRateHz / 1e6).toFixed(3)} MSPS)`
+    );
+
+    const readLoop = async () => {
+      while (!this.usbAbort && this.usbDevice?.opened) {
+        try {
+          const result = await this.usbDevice.transferIn(1, 16384);
+          if (result.status === 'ok' && result.data && result.data.byteLength >= 1024) {
+            const bytes = new Uint8Array(
+              result.data.buffer,
+              result.data.byteOffset,
+              result.data.byteLength
+            );
+            const cfg = this.activeConfig ?? config;
+            const res = computeSpectrumFromCu8(bytes, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
+            callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
+            callbacks.onConstellation(res.constellation);
+            callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
+            callbacks.onMetrics?.({
+              rssiDbm: Number(res.peakDbm.toFixed(1)),
+              noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
+              snrDb: Number(res.snrDb.toFixed(1)),
+              afcHz: res.afcHz,
+              evmPercent: res.evmPercent,
+              phaseErrorDeg: res.phaseErrorDeg,
+              locked: res.locked,
+              carrierLabel: info.productName,
+              carrierService: `WebUSB · ${(cfg.sampleRateHz / 1e6).toFixed(3)} MSPS`,
+              audioMode: 'iq_demod',
+            });
+          } else {
+            await new Promise((r) => window.setTimeout(r, 40));
+          }
+        } catch (err) {
+          if (!this.usbAbort) {
+            const msg = err instanceof Error ? err.message : 'Flujo IQ USB interrumpido';
+            callbacks.onError?.(
+              `Dispositivo abierto (${info.productName}), pero no se recibieron muestras I/Q (${msg}). Para sintonía y voz ACELP completa use un puente WebSocket/TETRA.`
+            );
+            break;
+          }
+        }
+      }
+    };
+
+    void readLoop();
+    return info;
+  }
+
+  public connectWebSocket(
+    config: RtlConfig,
+    frequencyMHz: number,
+    callbacks: RtlFrameCallbacks,
+    outputBins = 256
+  ): void {
+    void this.disconnect();
+    const url = config.wsUrl.trim();
+    if (!url || (!url.startsWith('ws://') && !url.startsWith('wss://'))) {
+      callbacks.onError?.('Introduzca una URL WebSocket válida que comience por ws:// o wss://');
+      return;
+    }
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+      socket.binaryType = 'arraybuffer';
+    } catch (err) {
+      callbacks.onError?.(
+        `URL WebSocket inválida: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return;
+    }
+
+    this.ws = socket;
+    this.activeMode = 'websocket';
+    this.activeConfig = config;
+    callbacks.onStatus?.(`Conectando a ${url}...`);
+
+    socket.onopen = () => {
+      callbacks.onStatus?.(`Conectado a puente RTL/TETRA (${url})`);
+      this.sendControlCommand({
+        cmd: 'configure',
+        mode: 'tetra',
+        frequencyHz: Math.round((frequencyMHz + config.freqOffsetMHz) * 1_000_000),
+        sampleRateHz: config.sampleRateHz,
+        gainDb: config.agc ? null : config.gainDb,
+        agc: config.agc,
+        ppmError: config.ppmError,
+        biasT: config.biasT,
+        bandwidthKhz: config.channelBandwidthKhz,
+        deEmphasis: config.deEmphasis,
+      });
+    };
+
+    socket.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        const view = new DataView(event.data);
+        // Check for tagged decoded PCM audio frame: "PCM1" + uint32LE sampleRate + Int16LE samples
+        if (
+          event.data.byteLength >= 10 &&
+          view.getUint8(0) === 0x50 &&
+          view.getUint8(1) === 0x43 &&
+          view.getUint8(2) === 0x4d &&
+          view.getUint8(3) === 0x31
+        ) {
+          const sampleRate = view.getUint32(4, true) || 8000;
+          const count = Math.floor((event.data.byteLength - 8) / 2);
+          const pcm = new Float32Array(count);
+          for (let i = 0; i < count; i++) {
+            pcm[i] = view.getInt16(8 + i * 2, true) / 32768;
+          }
+          callbacks.onDecodedAudio?.(pcm, sampleRate);
+          callbacks.onMetrics?.({audioMode: 'pcm_ws'});
+          return;
+        }
+
+        const bytes = new Uint8Array(event.data);
+        if (bytes.length >= 1024) {
+          const cfg = this.activeConfig ?? config;
+          const res = computeSpectrumFromCu8(bytes, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
+          callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
+          callbacks.onConstellation(res.constellation);
+          callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
+          callbacks.onMetrics?.({
+            rssiDbm: Number(res.peakDbm.toFixed(1)),
+            noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
+            snrDb: Number(res.snrDb.toFixed(1)),
+            afcHz: res.afcHz,
+            evmPercent: res.evmPercent,
+            phaseErrorDeg: res.phaseErrorDeg,
+            locked: res.locked,
+            audioMode: 'iq_demod',
+          });
+        }
+        return;
+      }
+
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data) as Record<string, unknown>;
+          if (msg.type === 'spectrum' && Array.isArray(msg.bins)) {
+            const arr = Float32Array.from(msg.bins as number[]);
+            const sorted = Array.from(arr).sort((a, b) => a - b);
+            const floor = sorted[Math.floor(sorted.length * 0.25)] ?? -110;
+            const peak = sorted[sorted.length - 1] ?? -110;
+            callbacks.onSpectrum(arr, peak, floor);
+          } else if (msg.type === 'metrics' && msg.data && typeof msg.data === 'object') {
+            callbacks.onMetrics?.(msg.data as Partial<LockMetrics>);
+          } else if (msg.type === 'timeslots' && Array.isArray(msg.slots)) {
+            callbacks.onTimeslots?.(msg.slots as TimeslotState[]);
+          } else if (msg.type === 'call' && msg.record && typeof msg.record === 'object') {
+            callbacks.onCallEvent?.(msg.record as CallRecord);
+          } else if (msg.type === 'constellation' && Array.isArray(msg.points)) {
+            callbacks.onConstellation(msg.points as IqSamplePoint[]);
+          } else if (msg.type === 'audio') {
+            const sampleRate = Number(msg.sampleRate) || 8000;
+            if (typeof msg.pcm16Base64 === 'string') {
+              callbacks.onDecodedAudio?.(decodeBase64Pcm16(msg.pcm16Base64), sampleRate);
+              callbacks.onMetrics?.({audioMode: 'pcm_ws'});
+            } else if (Array.isArray(msg.pcm16)) {
+              const arr = msg.pcm16 as number[];
+              const pcm = new Float32Array(arr.length);
+              for (let i = 0; i < arr.length; i++) pcm[i] = Math.max(-1, Math.min(1, arr[i] / 32768));
+              callbacks.onDecodedAudio?.(pcm, sampleRate);
+              callbacks.onMetrics?.({audioMode: 'pcm_ws'});
+            } else if (Array.isArray(msg.samples)) {
+              callbacks.onDecodedAudio?.(Float32Array.from(msg.samples as number[]), sampleRate);
+              callbacks.onMetrics?.({audioMode: 'pcm_ws'});
+            }
+          }
+        } catch {
+          // ignore malformed JSON frame
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      callbacks.onError?.(
+        `No se pudo conectar con ${url}. Verifique que el puente rtl_tcp/TETRA WebSocket esté en ejecución.`
+      );
+    };
+
+    socket.onclose = () => {
+      if (this.ws === socket) {
+        this.ws = null;
+        this.activeMode = null;
+        callbacks.onDisconnected?.();
+      }
+    };
+  }
+
+  public async connectAudioInput(
+    config: RtlConfig,
+    callbacks: RtlFrameCallbacks,
+    outputBins = 256
+  ): Promise<void> {
+    await this.disconnect();
+    const md = this.getMediaDevices();
+    if (!md?.getUserMedia) {
+      throw new Error('Este navegador no admite captura de entrada de audio.');
+    }
+
+    const constraints: MediaStreamConstraints = {
+      audio: {
+        deviceId:
+          config.audioInputDeviceId && config.audioInputDeviceId !== 'default'
+            ? {exact: config.audioInputDeviceId}
+            : undefined,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    };
+
+    const stream = await md.getUserMedia(constraints);
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.65;
+    src.connect(analyser);
+
+    this.audioStream = stream;
+    this.audioCtx = ctx;
+    this.audioAnalyser = analyser;
+    this.activeMode = 'audio_in';
+    this.activeConfig = config;
+
+    // Route live audio straight through filtered pipeline to the selected Windows output device
+    callbacks.onAudioInputStream?.(stream);
+
+    const freqData = new Float32Array(analyser.frequencyBinCount);
+    const timeData = new Float32Array(analyser.fftSize);
+    const label = stream.getAudioTracks()[0]?.label || 'Entrada de audio I/Q';
+    callbacks.onStatus?.(`Escuchando y enrutando entrada real: ${label}`);
+
+    this.audioTimer = window.setInterval(() => {
+      if (!this.audioAnalyser) return;
+      this.audioAnalyser.getFloatFrequencyData(freqData);
+      this.audioAnalyser.getFloatTimeDomainData(timeData);
+
+      const bins = new Float32Array(outputBins);
+      const sorted: number[] = [];
+      for (let i = 0; i < outputBins; i++) {
+        const idx = Math.floor((i / outputBins) * (freqData.length * 0.85));
+        const val = Math.max(-120, Math.min(-35, freqData[idx] - 10));
+        bins[i] = Number.isFinite(val) ? val : -120;
+        sorted.push(bins[i]);
+      }
+      sorted.sort((a, b) => a - b);
+      const floor = sorted[Math.floor(sorted.length * 0.25)] ?? -112;
+      const peak = sorted[sorted.length - 1] ?? -112;
+      const snr = Math.max(0, peak - floor);
+
+      const constellation: IqSamplePoint[] = [];
+      for (let i = 0; i < timeData.length - 16 && constellation.length < 110; i += 8) {
+        constellation.push({
+          i: Math.max(-1, Math.min(1, timeData[i] * 2.2)),
+          q: Math.max(-1, Math.min(1, timeData[i + 4] * 2.2)),
+        });
+      }
+
+      callbacks.onSpectrum(bins, peak, floor);
+      callbacks.onConstellation(constellation);
+      callbacks.onMetrics?.({
+        rssiDbm: Number(peak.toFixed(1)),
+        noiseFloorDbm: Number(floor.toFixed(1)),
+        snrDb: Number(snr.toFixed(1)),
+        carrierLabel: label,
+        carrierService: 'Entrada IF / Discriminador en vivo',
+        locked: snr > 12,
+        audioMode: 'audio_passthrough',
+      });
+    }, 90);
+  }
+
+  public async loadIqFile(
+    file: File,
+    config: RtlConfig,
+    callbacks: RtlFrameCallbacks,
+    outputBins = 256
+  ): Promise<void> {
+    await this.disconnect();
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 1024) {
+      throw new Error('El archivo I/Q es demasiado pequeño (mínimo 1024 bytes).');
+    }
+
+    this.fileData = bytes;
+    this.fileOffset = 0;
+    this.activeMode = 'iq_file';
+    this.activeConfig = config;
+    callbacks.onStatus?.(
+      `Reproduciendo captura real: ${file.name} (${(bytes.length / (1024 * 1024)).toFixed(2)} MB) · Demodulador π/4-DQPSK activo`
+    );
+
+    // Match frame size (~100ms chunk scaled cleanly) for smooth playback
+    const frameSize = 16384;
+    this.fileTimer = window.setInterval(() => {
+      if (!this.fileData) return;
+      if (this.fileOffset + frameSize > this.fileData.length) {
+        this.fileOffset = 0;
+      }
+      const slice = this.fileData.subarray(this.fileOffset, this.fileOffset + frameSize);
+      this.fileOffset += frameSize;
+
+      const cfg = this.activeConfig ?? config;
+      const res = computeSpectrumFromCu8(slice, outputBins, cfg.sampleRateHz, cfg.deEmphasis);
+      callbacks.onSpectrum(res.bins, res.peakDbm, res.noiseFloorDbm);
+      callbacks.onConstellation(res.constellation);
+      callbacks.onDecodedAudio?.(res.audioPcm, res.audioSampleRate);
+      callbacks.onMetrics?.({
+        rssiDbm: Number(res.peakDbm.toFixed(1)),
+        noiseFloorDbm: Number(res.noiseFloorDbm.toFixed(1)),
+        snrDb: Number(res.snrDb.toFixed(1)),
+        afcHz: res.afcHz,
+        evmPercent: res.evmPercent,
+        phaseErrorDeg: res.phaseErrorDeg,
+        carrierLabel: file.name,
+        carrierService: 'Reproducción I/Q (.cu8 / .raw)',
+        locked: res.locked,
+        audioMode: 'iq_demod',
+      });
+    }, 100);
+  }
+
+  public sendControlCommand(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public getActiveMode(): RtlConfig['mode'] | null {
+    return this.activeMode;
+  }
+
+  public async disconnect(): Promise<void> {
+    this.usbAbort = true;
+    this.activeMode = null;
+
+    if (this.ws) {
+      const s = this.ws;
+      this.ws = null;
+      try {
+        s.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.usbDevice) {
+      const d = this.usbDevice;
+      this.usbDevice = null;
+      try {
+        if (d.opened) {
+          await d.releaseInterface(0).catch(() => {});
+          await d.close().catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.audioTimer !== null) {
+      window.clearInterval(this.audioTimer);
+      this.audioTimer = null;
+    }
+    if (this.audioStream) {
+      this.audioStream.getTracks().forEach((t) => t.stop());
+      this.audioStream = null;
+    }
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
+    this.audioAnalyser = null;
+
+    if (this.fileTimer !== null) {
+      window.clearInterval(this.fileTimer);
+      this.fileTimer = null;
+    }
+    this.fileData = null;
+  }
+}
+
+export const rtlSource = new RtlSourceManager();

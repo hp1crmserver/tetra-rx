@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="12" fill="#080C12"/>
+  <rect x="2" y="2" width="60" height="60" rx="10" stroke="#1E293B" stroke-width="2"/>
+  <!-- Radio carrier arcs -->
+  <path d="M18 40a16 16 0 0 1 0-16" stroke="#0891B2" stroke-width="3" stroke-linecap="round"/>
+  <path d="M46 24a16 16 0 0 1 0 16" stroke="#0891B2" stroke-width="3" stroke-linecap="round"/>
+  <!-- 4 TDMA spectrum bars -->
+  <rect x="22" y="31" width="4" height="17" rx="1" fill="#22D3EE"/>
+  <rect x="28" y="21" width="4" height="27" rx="1" fill="#22D3EE"/>
+  <rect x="34" y="26" width="4" height="22" rx="1" fill="#06B6D4"/>
+  <rect x="40" y="34" width="4" height="14" rx="1" fill="#F59E0B"/>
+  <!-- Center carrier peak dot -->
+  <circle cx="30" cy="15" r="3" fill="#22D3EE"/>
+</svg>
