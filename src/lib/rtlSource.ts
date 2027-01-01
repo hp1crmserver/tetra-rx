@@ -10,28 +10,38 @@ import {
   TimeslotState,
 } from '../types/tetra';
 import {getCountryFromMcc, TetraEarIqDecoder} from './tetraEarEngine';
-import {Rtl2832uUsbDevice, UsbDeviceLike} from './rtl2832u';
+import {Rtl2832uUsbDevice, UsbDeviceLike, discoverUsbInterfaceAndEndpoint} from './rtl2832u';
 
-// Known RTL2832U / RTL-SDR USB Vendor & Product IDs
+// Broadened RTL2832U / RTL-SDR USB Vendor IDs (matches all Realtek RTL2832/2838 PIDs + known clones)
 export const RTL_USB_FILTERS: Array<{vendorId: number; productId?: number}> = [
-  {vendorId: 0x0bda, productId: 0x2838}, // Realtek RTL2838UHIDIR (RTL-SDR Blog V3/V4, Nooelec, generic R820T2)
-  {vendorId: 0x0bda, productId: 0x2832}, // Realtek RTL2832U
-  {vendorId: 0x0ccd, productId: 0x00a9}, // Terratec Cinergy T Stick Black
-  {vendorId: 0x0ccd, productId: 0x00b3}, // Terratec NOXON DAB/DAB+
-  {vendorId: 0x0ccd, productId: 0x00d7}, // Terratec Cinergy T Stick+
-  {vendorId: 0x185b, productId: 0x0620}, // Compro Videomate U620F
-  {vendorId: 0x1f4d, productId: 0xb803}, // GTek T803
-  {vendorId: 0x1f4d, productId: 0xc803}, // Lifeview LV5TDeluxe
-  {vendorId: 0x1d19, productId: 0x1101}, // Dexatek DK DVB-T Dongle
-  {vendorId: 0x1d19, productId: 0x1104}, // Dexatek DK DVB-T Dongle (Logilink VG0002A)
+  {vendorId: 0x0bda}, // Realtek RTL2832U / RTL2838 (RTL-SDR Blog V3/V4, Nooelec NESDR, genéricos)
+  {vendorId: 0x0ccd}, // TerraTec Cinergy / NOXON
+  {vendorId: 0x185b}, // Compro Videomate
+  {vendorId: 0x1f4d}, // GTek / Lifeview / MyGica
+  {vendorId: 0x1d19}, // Dexatek / Logilink
+  {vendorId: 0x15f4}, // HanfTek / Astrometa
+  {vendorId: 0x1b80}, // Afatech / SVEON / EzCap
+  {vendorId: 0x0413}, // Leadtek WinFast
+  {vendorId: 0x0458}, // Genius
+  {vendorId: 0x0b05}, // ASUS
+  {vendorId: 0x14aa}, // WideView / Twintech
 ];
+
+export interface WebUsbStatus {
+  supported: boolean;
+  secureContext: boolean;
+  inIframe: boolean;
+  policyAllowed: boolean;
+  reason: 'ready' | 'unsupported' | 'insecure' | 'iframe_blocked';
+  message: string | null;
+}
 
 type NavigatorWithUsb = Navigator & {
   usb?: {
     getDevices: () => Promise<UsbDeviceLike[]>;
     requestDevice: (options: {filters: Array<{vendorId: number; productId?: number}>}) => Promise<UsbDeviceLike>;
-    addEventListener: (type: 'connect' | 'disconnect', listener: () => void) => void;
-    removeEventListener: (type: 'connect' | 'disconnect', listener: () => void) => void;
+    addEventListener: (type: 'connect' | 'disconnect', listener: (ev?: {device?: UsbDeviceLike}) => void) => void;
+    removeEventListener: (type: 'connect' | 'disconnect', listener: (ev?: {device?: UsbDeviceLike}) => void) => void;
   };
 };
 
@@ -295,6 +305,8 @@ export class RtlSourceManager {
   private ws: WebSocket | null = null;
   private usbDevice: UsbDeviceLike | null = null;
   private usbTuner: Rtl2832uUsbDevice | null = null;
+  private usbInterfaceNumber = 0;
+  private usbDisconnectListener: ((ev?: {device?: UsbDeviceLike}) => void) | null = null;
   private usbCmdQueue: Promise<void> = Promise.resolve();
   private usbAbort = false;
   private audioCtx: AudioContext | null = null;
@@ -328,8 +340,111 @@ export class RtlSourceManager {
     }
   }
 
+  public getWebUsbStatus(): WebUsbStatus {
+    const secureContext = typeof window === 'undefined' ? true : Boolean(window.isSecureContext);
+    let inIframe = false;
+    if (typeof window !== 'undefined') {
+      try {
+        inIframe = window.self !== window.top;
+      } catch {
+        inIframe = true;
+      }
+    }
+
+    const usb = this.getUsb();
+    if (!secureContext) {
+      return {
+        supported: Boolean(usb),
+        secureContext: false,
+        inIframe,
+        policyAllowed: false,
+        reason: 'insecure',
+        message: 'WebUSB requiere HTTPS o localhost. Abra la aplicación por HTTPS o use el puente rtl_tcp/WS.',
+      };
+    }
+
+    if (!usb) {
+      return {
+        supported: false,
+        secureContext,
+        inIframe,
+        policyAllowed: false,
+        reason: 'unsupported',
+        message: 'Este navegador no soporta WebUSB (use Chrome, Edge o Chromium; Firefox/Safari no lo incluyen).',
+      };
+    }
+
+    let policyAllowed = true;
+    try {
+      const docAny = document as unknown as {
+        permissionsPolicy?: {allowsFeature?: (feature: string) => boolean};
+        featurePolicy?: {allowsFeature?: (feature: string) => boolean};
+      };
+      if (typeof docAny.permissionsPolicy?.allowsFeature === 'function') {
+        policyAllowed = docAny.permissionsPolicy.allowsFeature('usb');
+      } else if (typeof docAny.featurePolicy?.allowsFeature === 'function') {
+        policyAllowed = docAny.featurePolicy.allowsFeature('usb');
+      }
+    } catch {
+      policyAllowed = true;
+    }
+
+    if (!policyAllowed) {
+      return {
+        supported: true,
+        secureContext,
+        inIframe,
+        policyAllowed: false,
+        reason: 'iframe_blocked',
+        message:
+          'El acceso WebUSB está bloqueado por la política de este marco integrado (iframe). Ábrala en una pestaña independiente o use el puente rtl_tcp/WS.',
+      };
+    }
+
+    return {
+      supported: true,
+      secureContext,
+      inIframe,
+      policyAllowed: true,
+      reason: 'ready',
+      message: null,
+    };
+  }
+
   public isWebUsbSupported(): boolean {
-    return Boolean(this.getUsb());
+    return this.getWebUsbStatus().supported;
+  }
+
+  private getDeviceId(dev: UsbDeviceLike, idx: number | string = 0): string {
+    return `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || idx}`;
+  }
+
+  private toDeviceInfo(dev: UsbDeviceLike, idx: number | string = 0): RtlDeviceInfo {
+    return {
+      id: this.getDeviceId(dev, idx),
+      vendorId: dev.vendorId,
+      productId: dev.productId,
+      productName: dev.productName || 'RTL2832U SDR',
+      manufacturerName: dev.manufacturerName || 'Realtek',
+      serialNumber: dev.serialNumber,
+    };
+  }
+
+  private formatUsbError(err: unknown): string {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const name = err instanceof Error ? err.name : '';
+    const lower = rawMsg.toLowerCase();
+
+    if (lower.includes('permissions policy') || lower.includes('disallowed by permissions')) {
+      return 'WebUSB bloqueado por Permissions-Policy del marco actual. Abra la app en una pestaña independiente HTTPS o use el puente ws://127.0.0.1:8765.';
+    }
+    if (name === 'SecurityError' || lower.includes('access denied') || lower.includes('security')) {
+      return `Acceso USB denegado (${rawMsg}). En Windows instale el controlador WinUSB con Zadig en «Bulk-In, Interface (Interface 0)».`;
+    }
+    if (lower.includes('unable to claim interface') || lower.includes('claiminterface') || lower.includes('busy')) {
+      return `La interfaz USB está ocupada por otro programa o driver (${rawMsg}). Cierre SDR#/SDR++/rtl_tcp; en Windows use Zadig (WinUSB en Interface 0) y en Linux ejecute «sudo rmmod dvb_usb_rtl28xxu».`;
+    }
+    return `No se pudo reclamar el dispositivo RTL USB (${rawMsg}). En Windows asegure WinUSB (Zadig en Interface 0) y cierre otras apps SDR; en Linux libere dvb_usb_rtl28xxu.`;
   }
 
   private queueUsbCommand(task: (tuner: Rtl2832uUsbDevice) => Promise<void>): void {
@@ -454,33 +569,37 @@ export class RtlSourceManager {
     if (!usb) return [];
     try {
       const devices = await usb.getDevices();
-      return devices.map((d, idx) => ({
-        id: `${d.vendorId.toString(16)}:${d.productId.toString(16)}:${d.serialNumber || idx}`,
-        vendorId: d.vendorId,
-        productId: d.productId,
-        productName: d.productName || 'RTL2832U SDR',
-        manufacturerName: d.manufacturerName || 'Realtek',
-        serialNumber: d.serialNumber,
-      }));
+      return devices.map((d, idx) => this.toDeviceInfo(d, idx));
     } catch {
       return [];
     }
   }
 
-  public async requestUsbDevice(): Promise<RtlDeviceInfo | null> {
-    const usb = this.getUsb();
-    if (!usb) {
-      throw new Error('WebUSB no está disponible en este navegador. Use Chrome, Edge o Chromium por HTTPS.');
+  public async requestUsbDevice(allowAllUsb = false): Promise<RtlDeviceInfo | null> {
+    const status = this.getWebUsbStatus();
+    if (status.reason !== 'ready') {
+      throw new Error(status.message || 'WebUSB no está disponible en este contexto.');
     }
-    const dev = await usb.requestDevice({filters: RTL_USB_FILTERS});
-    return {
-      id: `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || '0'}`,
-      vendorId: dev.vendorId,
-      productId: dev.productId,
-      productName: dev.productName || 'RTL2832U SDR',
-      manufacturerName: dev.manufacturerName || 'Realtek',
-      serialNumber: dev.serialNumber,
-    };
+    const usb = this.getUsb()!;
+    let dev: UsbDeviceLike;
+    try {
+      dev = await usb.requestDevice({filters: allowAllUsb ? [] : RTL_USB_FILTERS});
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotFoundError') {
+        return null;
+      }
+      throw new Error(this.formatUsbError(err));
+    }
+
+    const authorized = await usb.getDevices().catch(() => []);
+    const matchedIdx = authorized.findIndex(
+      (d) =>
+        d.vendorId === dev.vendorId &&
+        d.productId === dev.productId &&
+        (d.serialNumber || '') === (dev.serialNumber || '')
+    );
+    return this.toDeviceInfo(dev, matchedIdx >= 0 ? matchedIdx : 0);
   }
 
   public async listAudioInputDevices(): Promise<AudioDeviceOption[]> {
@@ -510,17 +629,59 @@ export class RtlSourceManager {
     config: RtlConfig,
     callbacks: RtlFrameCallbacks,
     outputBins = 256,
-    initialFrequencyMHz = 380
+    initialFrequencyMHz = 380,
+    preferredDeviceId?: string
   ): Promise<RtlDeviceInfo> {
-    await this.disconnect();
-    const usb = this.getUsb();
-    if (!usb) {
-      throw new Error('WebUSB no está soportado en este navegador. Pruebe Chrome o Edge.');
+    const status = this.getWebUsbStatus();
+    if (status.reason !== 'ready') {
+      throw new Error(status.message || 'WebUSB no está disponible.');
     }
 
-    const existing = await usb.getDevices();
-    const dev = existing[0] ?? (await usb.requestDevice({filters: RTL_USB_FILTERS}));
+    await this.disconnect();
+    const usb = this.getUsb()!;
 
+    const existing = await usb.getDevices().catch(() => []);
+    let dev: UsbDeviceLike | undefined;
+    let devIdx = 0;
+
+    if (preferredDeviceId) {
+      const idx = existing.findIndex((d, i) => this.getDeviceId(d, i) === preferredDeviceId);
+      if (idx >= 0) {
+        dev = existing[idx];
+        devIdx = idx;
+      }
+    } else if (existing.length > 0) {
+      const knownIdx = existing.findIndex((d) =>
+        RTL_USB_FILTERS.some((f) => f.vendorId === d.vendorId)
+      );
+      devIdx = knownIdx >= 0 ? knownIdx : 0;
+      dev = existing[devIdx];
+    }
+
+    if (!dev) {
+      try {
+        dev = await usb.requestDevice({filters: RTL_USB_FILTERS});
+      } catch (err) {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'NotFoundError') {
+          throw new Error(
+            'No se seleccionó ningún RTL USB. Si su dongle no aparece en la ventana, instale el driver WinUSB con Zadig o use «Ver todos los USB».'
+          );
+        }
+        throw new Error(this.formatUsbError(err));
+      }
+      const after = await usb.getDevices().catch(() => []);
+      const idx = after.findIndex(
+        (d) =>
+          d.vendorId === dev!.vendorId &&
+          d.productId === dev!.productId &&
+          (d.serialNumber || '') === (dev!.serialNumber || '')
+      );
+      devIdx = idx >= 0 ? idx : 0;
+    }
+
+    let ifaceNum = 0;
+    let bulkInEndpoint = 1;
     try {
       if (!dev.opened) {
         await dev.open();
@@ -528,12 +689,14 @@ export class RtlSourceManager {
       if (!dev.configuration) {
         await dev.selectConfiguration(1);
       }
-      await dev.claimInterface(0);
+      const discovered = discoverUsbInterfaceAndEndpoint(dev);
+      ifaceNum = discovered.interfaceNumber;
+      bulkInEndpoint = discovered.bulkInEndpoint;
+      await dev.claimInterface(ifaceNum);
+      await dev.clearHalt?.('in', bulkInEndpoint).catch(() => {});
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `No se pudo reclamar el dispositivo USB (${msg}). En Windows use Zadig (WinUSB); en Linux libere dvb_usb_rtl28xxu.`
-      );
+      await dev.close().catch(() => {});
+      throw new Error(this.formatUsbError(err));
     }
 
     const tuner = new Rtl2832uUsbDevice(dev);
@@ -549,13 +712,16 @@ export class RtlSourceManager {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await dev.releaseInterface(0).catch(() => {});
+      await dev.releaseInterface(ifaceNum).catch(() => {});
       await dev.close().catch(() => {});
-      throw new Error(`Fallo al inicializar sintonizador RTL2832U/R820T2 (${msg}).`);
+      throw new Error(
+        `Fallo al inicializar el sintonizador RTL2832U/R820T2 (${msg}). Asegúrese de seleccionar Interface 0 (no el receptor IR Interface 1) en Zadig.`
+      );
     }
 
     this.usbDevice = dev;
     this.usbTuner = tuner;
+    this.usbInterfaceNumber = ifaceNum;
     this.usbCmdQueue = Promise.resolve();
     this.activeMode = 'webusb';
     this.activeConfig = config;
@@ -564,23 +730,31 @@ export class RtlSourceManager {
     this.usbAbort = false;
     this.tetraDecoder.reset();
 
-    const info: RtlDeviceInfo = {
-      id: `${dev.vendorId.toString(16)}:${dev.productId.toString(16)}:${dev.serialNumber || '0'}`,
-      vendorId: dev.vendorId,
-      productId: dev.productId,
-      productName: dev.productName || 'RTL2832U SDR',
-      manufacturerName: dev.manufacturerName || 'Realtek',
-      serialNumber: dev.serialNumber,
+    const onDisconnectEvent = (ev?: {device?: UsbDeviceLike}) => {
+      if (!ev?.device || ev.device === dev) {
+        this.usbAbort = true;
+        callbacks.onError?.('Dispositivo RTL USB desconectado físicamente.');
+        void this.disconnect();
+        callbacks.onDisconnected?.();
+      }
     };
+    this.usbDisconnectListener = onDisconnectEvent;
+    try {
+      usb.addEventListener('disconnect', onDisconnectEvent);
+    } catch {
+      // ignore if event listener unavailable
+    }
+
+    const info = this.toDeviceInfo(dev, devIdx);
 
     callbacks.onStatus?.(
-      `RTL2832U (${tuner.getTunerName()}) sintonizado a ${(freqHz / 1e6).toFixed(4)} MHz · TetraEar π/4-DQPSK activo`
+      `RTL2832U (${tuner.getTunerName()}) · IF${ifaceNum}/EP${bulkInEndpoint} · ${(freqHz / 1e6).toFixed(4)} MHz · TetraEar activo`
     );
 
     const readLoop = async () => {
       while (!this.usbAbort && this.usbDevice?.opened) {
         try {
-          const result = await this.usbDevice.transferIn(1, 65536);
+          const result = await this.usbDevice.transferIn(bulkInEndpoint, 65536);
           if (result.status === 'ok' && result.data && result.data.byteLength >= 1024) {
             const bytes = new Uint8Array(
               result.data.buffer,
@@ -599,6 +773,9 @@ export class RtlSourceManager {
               callbacks
             );
             await new Promise((r) => setTimeout(r, 4));
+          } else if (result.status === 'stall') {
+            await this.usbDevice.clearHalt?.('in', bulkInEndpoint).catch(() => {});
+            await new Promise((r) => setTimeout(r, 20));
           } else {
             await new Promise((r) => setTimeout(r, 40));
           }
@@ -940,13 +1117,24 @@ export class RtlSourceManager {
       }
     }
 
+    if (this.usbDisconnectListener) {
+      try {
+        this.getUsb()?.removeEventListener('disconnect', this.usbDisconnectListener);
+      } catch {
+        // ignore
+      }
+      this.usbDisconnectListener = null;
+    }
+
     if (this.usbDevice) {
       const d = this.usbDevice;
+      const iface = this.usbInterfaceNumber;
       this.usbDevice = null;
       this.usbTuner = null;
+      this.usbInterfaceNumber = 0;
       try {
         if (d.opened) {
-          await d.releaseInterface(0).catch(() => {});
+          await d.releaseInterface(iface).catch(() => {});
           await d.close().catch(() => {});
         }
       } catch {

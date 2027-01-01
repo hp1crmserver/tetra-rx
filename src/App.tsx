@@ -286,9 +286,10 @@ export default function App() {
   const [rtlStatusMsg, setRtlStatusMsg] = useState<string | null>(null);
   const [rtlErrorMsg, setRtlErrorMsg] = useState<string | null>(null);
   const [authorizedUsbDevices, setAuthorizedUsbDevices] = useState<RtlDeviceInfo[]>([]);
+  const [selectedUsbId, setSelectedUsbId] = useState<string | null>(null);
   const [connectedUsbDevice, setConnectedUsbDevice] = useState<RtlDeviceInfo | null>(null);
   const [audioInputDevices, setAudioInputDevices] = useState<AudioDeviceOption[]>([]);
-  const webUsbSupported = useMemo(() => rtlSource.isWebUsbSupported(), []);
+  const webUsbStatus = useMemo(() => rtlSource.getWebUsbStatus(), []);
 
   // Windows physical & virtual audio output state
   const [outputDevices, setOutputDevices] = useState<AudioOutputDevice[]>([
@@ -475,6 +476,9 @@ export default function App() {
   const refreshRtlDevices = useCallback(async () => {
     const usbList = await rtlSource.listAuthorizedUsbDevices();
     setAuthorizedUsbDevices(usbList);
+    setSelectedUsbId((curr) =>
+      curr && usbList.some((d) => d.id === curr) ? curr : usbList[0]?.id ?? null
+    );
     const inputs = await rtlSource.listAudioInputDevices();
     setAudioInputDevices(inputs);
   }, []);
@@ -632,7 +636,7 @@ export default function App() {
     [rtlConfig.channelBandwidthKhz, rtlConfig.deEmphasis]
   );
 
-  const handleConnectRtl = async () => {
+  const handleConnectRtl = async (explicitUsbId?: string) => {
     audioEngine.unlock();
     audioEngine.resetTelemetry();
     setRtlErrorMsg(null);
@@ -642,7 +646,14 @@ export default function App() {
 
     try {
       if (rtlConfig.mode === 'webusb') {
-        const info = await rtlSource.connectWebUsb(rtlConfig, cbs, SPECTRUM_BINS, frequencyMHz);
+        const info = await rtlSource.connectWebUsb(
+          rtlConfig,
+          cbs,
+          SPECTRUM_BINS,
+          frequencyMHz,
+          explicitUsbId ?? selectedUsbId ?? undefined
+        );
+        setSelectedUsbId(info.id);
         setConnectedUsbDevice(info);
         setConnectionState('connected');
         await refreshRtlDevices();
@@ -684,14 +695,22 @@ export default function App() {
     setTetraStats(createEmptyTetraEarStats());
   };
 
-  const handleRequestUsbPair = async () => {
+  const handleRequestUsbPair = async (allowAllUsb = false) => {
     setRtlErrorMsg(null);
     try {
-      const info = await rtlSource.requestUsbDevice();
-      if (info) {
-        setRtlStatusMsg(`Dispositivo autorizado: ${info.productName}`);
-        await refreshRtlDevices();
+      const info = await rtlSource.requestUsbDevice(allowAllUsb);
+      if (!info) {
+        setRtlStatusMsg(
+          allowAllUsb
+            ? 'No se seleccionó ningún dispositivo USB.'
+            : 'No se seleccionó ningún RTL USB. Si su dongle no aparece en la lista, pruebe «Ver todos los USB» o verifique WinUSB en Zadig.'
+        );
+        return;
       }
+      setSelectedUsbId(info.id);
+      setRtlStatusMsg(`Dispositivo USB autorizado: ${info.productName}. Conectando...`);
+      await refreshRtlDevices();
+      await handleConnectRtl(info.id);
     } catch (err) {
       setRtlErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -1100,14 +1119,16 @@ export default function App() {
                     connectionState={connectionState}
                     statusMessage={rtlStatusMsg}
                     errorMessage={rtlErrorMsg}
-                    webUsbSupported={webUsbSupported}
+                    webUsbStatus={webUsbStatus}
                     authorizedUsbDevices={authorizedUsbDevices}
+                    selectedUsbId={selectedUsbId}
                     connectedUsbDevice={connectedUsbDevice}
                     audioInputDevices={audioInputDevices}
                     onChangeConfig={handleUpdateRtlConfig}
+                    onSelectUsbId={setSelectedUsbId}
                     onConnect={() => void handleConnectRtl()}
                     onDisconnect={() => void handleDisconnectRtl()}
-                    onRequestUsbPair={() => void handleRequestUsbPair()}
+                    onRequestUsbPair={(allowAll) => void handleRequestUsbPair(allowAll)}
                     onRefreshDevices={() => void refreshRtlDevices()}
                     onLoadIqFile={(file) => void handleLoadIqFile(file)}
                     compact

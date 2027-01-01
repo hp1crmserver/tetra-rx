@@ -1,5 +1,6 @@
 import React, {useRef} from 'react';
 import {
+  ExternalLink,
   FileAudio,
   Plug,
   RefreshCw,
@@ -7,6 +8,7 @@ import {
   Usb,
   Waves,
 } from 'lucide-react';
+import {WebUsbStatus} from '../lib/rtlSource';
 import {RTL_GAIN_STEPS, RTL_SAMPLE_RATES} from '../lib/tetraEngine';
 import {
   AudioDeviceOption,
@@ -21,14 +23,16 @@ interface RtlConnectionPanelProps {
   connectionState: RtlConnectionState;
   statusMessage: string | null;
   errorMessage: string | null;
-  webUsbSupported: boolean;
+  webUsbStatus: WebUsbStatus;
   authorizedUsbDevices: RtlDeviceInfo[];
+  selectedUsbId: string | null;
   connectedUsbDevice: RtlDeviceInfo | null;
   audioInputDevices: AudioDeviceOption[];
   onChangeConfig: (patch: Partial<RtlConfig>) => void;
+  onSelectUsbId: (id: string) => void;
   onConnect: () => void;
   onDisconnect: () => void;
-  onRequestUsbPair: () => void;
+  onRequestUsbPair: (allowAllUsb?: boolean) => void;
   onRefreshDevices: () => void;
   onLoadIqFile: (file: File) => void;
   compact?: boolean;
@@ -46,11 +50,13 @@ export const RtlConnectionPanel: React.FC<RtlConnectionPanelProps> = ({
   connectionState,
   statusMessage,
   errorMessage,
-  webUsbSupported,
+  webUsbStatus,
   authorizedUsbDevices,
+  selectedUsbId,
   connectedUsbDevice,
   audioInputDevices,
   onChangeConfig,
+  onSelectUsbId,
   onConnect,
   onDisconnect,
   onRequestUsbPair,
@@ -142,41 +148,97 @@ export const RtlConnectionPanel: React.FC<RtlConnectionPanelProps> = ({
               </button>
             </div>
 
-            {!webUsbSupported && (
-              <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 px-2.5 py-2 leading-relaxed">
-                WebUSB requiere Chrome, Edge o Chromium en HTTPS. Puede usar el modo <strong>rtl_tcp / WS</strong> o <strong>Audio I/Q</strong>.
-              </p>
+            {webUsbStatus.reason !== 'ready' && (
+              <div className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 px-2.5 py-2 leading-relaxed flex flex-col gap-2">
+                <p>{webUsbStatus.message}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {webUsbStatus.reason === 'iframe_blocked' && typeof window !== 'undefined' && (
+                    <a
+                      href={window.location.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 border border-amber-500/50 bg-white dark:bg-[#080C12] px-2 py-1 font-medium text-amber-900 dark:text-amber-200 hover:border-amber-600"
+                    >
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                      Abrir en pestaña independiente
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeConfig({
+                        mode: 'websocket',
+                        wsUrl: config.wsUrl || 'ws://127.0.0.1:8765',
+                      })
+                    }
+                    className="border border-cyan-600/40 bg-white dark:bg-[#080C12] px-2 py-1 font-medium text-cyan-800 dark:text-cyan-200 hover:border-cyan-500 cursor-pointer"
+                  >
+                    Cambiar a rtl_tcp / WS
+                  </button>
+                </div>
+              </div>
             )}
 
             {connectedUsbDevice ? (
               <div className="border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2 font-mono text-[11px] text-emerald-800 dark:text-emerald-200">
-                {connectedUsbDevice.productName} ({connectedUsbDevice.vendorId.toString(16)}:{connectedUsbDevice.productId.toString(16)})
+                {connectedUsbDevice.productName} ({connectedUsbDevice.vendorId.toString(16).padStart(4, '0')}:{connectedUsbDevice.productId.toString(16).padStart(4, '0')})
               </div>
             ) : authorizedUsbDevices.length > 0 ? (
               <div className="divide-y divide-[#DCE3EC] dark:divide-[#1E293B] border border-[#DCE3EC] dark:border-[#1E293B] bg-slate-50 dark:bg-[#080C12]">
-                {authorizedUsbDevices.map((d) => (
-                  <div key={d.id} className="px-3 py-2 flex items-center justify-between text-[11px]">
-                    <span className="text-slate-800 dark:text-slate-200 truncate">{d.productName}</span>
-                    <span className="font-mono text-slate-500 dark:text-slate-400 shrink-0">
-                      {d.vendorId.toString(16)}:{d.productId.toString(16)}
-                    </span>
-                  </div>
-                ))}
+                {authorizedUsbDevices.map((d) => {
+                  const isSelected = selectedUsbId === d.id || (!selectedUsbId && authorizedUsbDevices[0]?.id === d.id);
+                  return (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => onSelectUsbId(d.id)}
+                      className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-[11px] transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-cyan-50 dark:bg-cyan-500/15 text-cyan-900 dark:text-cyan-100'
+                          : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <span className="truncate font-medium">
+                        {isSelected ? '● ' : '○ '}
+                        {d.productName}
+                      </span>
+                      <span className="font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                        {d.vendorId.toString(16).padStart(4, '0')}:{d.productId.toString(16).padStart(4, '0')}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             ) : (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Ningún dongle RTL2832U emparejado todavía. Pulse «Seleccionar USB» para conectar.
+                Ningún dongle RTL2832U emparejado todavía. Pulse «Seleccionar RTL USB» o «Conectar por WebUSB».
               </p>
             )}
 
-            {webUsbSupported && (
-              <button
-                type="button"
-                onClick={onRequestUsbPair}
-                className="border border-[#DCE3EC] dark:border-[#1E293B] bg-slate-50 dark:bg-[#080C12] px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:border-cyan-600 dark:hover:border-cyan-500/50 transition-colors cursor-pointer"
-              >
-                Seleccionar dispositivo USB
-              </button>
+            {webUsbStatus.reason === 'ready' && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onRequestUsbPair(false)}
+                    className="border border-[#DCE3EC] dark:border-[#1E293B] bg-slate-50 dark:bg-[#080C12] px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:border-cyan-600 dark:hover:border-cyan-500/50 transition-colors cursor-pointer"
+                  >
+                    Seleccionar RTL USB
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRequestUsbPair(true)}
+                    className="border border-[#DCE3EC] dark:border-[#1E293B] bg-slate-50 dark:bg-[#080C12] px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:border-cyan-600 dark:hover:border-cyan-500/50 transition-colors cursor-pointer"
+                    title="Mostrar todos los dispositivos USB del equipo por si su receptor usa otro VID/PID"
+                  >
+                    Ver todos los USB
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Windows: driver <span className="font-mono">WinUSB</span> con Zadig en{' '}
+                  <span className="font-mono">Bulk-In, Interface (Interface 0)</span>. Cierre SDR#/rtl_tcp antes de conectar.
+                </p>
+              </>
             )}
           </div>
         )}

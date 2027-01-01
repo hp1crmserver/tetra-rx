@@ -5,6 +5,22 @@
  * PPM correction, Bias-T GPIO, and USB FIFO buffers directly from the browser.
  */
 
+export interface UsbEndpointLike {
+  endpointNumber: number;
+  direction: 'in' | 'out';
+  type: 'bulk' | 'interrupt' | 'isochronous' | string;
+}
+
+export interface UsbInterfaceLike {
+  interfaceNumber: number;
+  alternate?: {
+    endpoints?: UsbEndpointLike[];
+  };
+  alternates?: Array<{
+    endpoints?: UsbEndpointLike[];
+  }>;
+}
+
 export interface UsbDeviceLike {
   vendorId: number;
   productId: number;
@@ -17,7 +33,11 @@ export interface UsbDeviceLike {
   selectConfiguration: (configurationValue: number) => Promise<void>;
   claimInterface: (interfaceNumber: number) => Promise<void>;
   releaseInterface: (interfaceNumber: number) => Promise<void>;
-  configuration: {configurationValue: number} | null;
+  clearHalt?: (direction: 'in' | 'out', endpointNumber: number) => Promise<void>;
+  configuration: {
+    configurationValue: number;
+    interfaces?: UsbInterfaceLike[];
+  } | null;
   transferIn: (endpointNumber: number, length: number) => Promise<{data?: DataView; status: string}>;
   controlTransferOut: (
     setup: {
@@ -39,6 +59,30 @@ export interface UsbDeviceLike {
     },
     length: number
   ) => Promise<{data?: DataView; status: string}>;
+}
+
+export function discoverUsbInterfaceAndEndpoint(dev: UsbDeviceLike): {
+  interfaceNumber: number;
+  bulkInEndpoint: number;
+} {
+  const interfaces = dev.configuration?.interfaces;
+  if (interfaces && interfaces.length > 0) {
+    for (const iface of interfaces) {
+      const eps = iface.alternate?.endpoints ?? iface.alternates?.[0]?.endpoints ?? [];
+      const bulkIn = eps.find((e) => e.direction === 'in' && e.type === 'bulk');
+      if (bulkIn) {
+        return {
+          interfaceNumber: iface.interfaceNumber,
+          bulkInEndpoint: bulkIn.endpointNumber,
+        };
+      }
+    }
+    return {
+      interfaceNumber: interfaces[0].interfaceNumber ?? 0,
+      bulkInEndpoint: 1,
+    };
+  }
+  return {interfaceNumber: 0, bulkInEndpoint: 1};
 }
 
 const XTAL_FREQ = 28_800_000;
@@ -150,6 +194,24 @@ export class Rtl2832uUsbDevice {
     return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
   }
 
+  private async demodReadReg(page: number, addr: number, len: number): Promise<Uint8Array> {
+    if (!this.dev.controlTransferIn) {
+      return new Uint8Array(len);
+    }
+    const res = await this.dev.controlTransferIn(
+      {
+        requestType: 'vendor',
+        recipient: 'device',
+        request: 0,
+        value: ((addr & 0xff) << 8) | 0x20,
+        index: page & 0x0f,
+      },
+      len
+    );
+    if (!res.data) return new Uint8Array(len);
+    return new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
+  }
+
   private async demodWriteReg(page: number, addr: number, val: number, len: 1 | 2): Promise<void> {
     const data = new Uint8Array(len);
     if (len === 1) {
@@ -168,8 +230,8 @@ export class Rtl2832uUsbDevice {
       },
       data
     );
-    // Read demod register page 0x0a/0x01 after write (standard librtlsdr latch settle)
-    await this.readReg(0, 0x0120, 1).catch(() => {});
+    // Read demod register page 0x0a, addr 0x01 after write (standard librtlsdr latch settle)
+    await this.demodReadReg(0x0a, 0x01, 1).catch(() => {});
   }
 
   private async setI2cRepeater(enable: boolean): Promise<void> {
@@ -266,35 +328,48 @@ export class Rtl2832uUsbDevice {
 
   private async probeAndInitTuner(): Promise<void> {
     await this.setI2cRepeater(true);
-
-    // Probe R820T/R820T2 (0x34) then R828D (0x74)
-    const reg0 = await this.i2cReadReg(R820T_I2C_ADDR, 0x00);
-    if (reg0 !== null && reg0 !== 0xff) {
-      this.tunerAddr = R820T_I2C_ADDR;
-      this.tunerName = reg0 === 0x96 || bitReverse8(reg0) === 0x69 ? 'R820T/R820T2' : 'R820T';
-    } else {
-      const reg0R828 = await this.i2cReadReg(R828D_I2C_ADDR, 0x00);
-      if (reg0R828 !== null && reg0R828 !== 0xff) {
-        this.tunerAddr = R828D_I2C_ADDR;
-        this.tunerName = 'R828D';
-      } else {
+    try {
+      // Probe R820T/R820T2 (0x34) then R828D (0x74)
+      const reg0 = await this.i2cReadReg(R820T_I2C_ADDR, 0x00);
+      if (reg0 !== null && reg0 !== 0xff && reg0 !== 0x00) {
         this.tunerAddr = R820T_I2C_ADDR;
-        this.tunerName = 'R820T2 (genérico)';
+        this.tunerName = reg0 === 0x69 || reg0 === 0x96 || bitReverse8(reg0) === 0x69 ? 'R820T/R820T2' : 'R820T';
+      } else {
+        const reg0R828 = await this.i2cReadReg(R828D_I2C_ADDR, 0x00);
+        if (reg0R828 !== null && reg0R828 !== 0xff && reg0R828 !== 0x00) {
+          this.tunerAddr = R828D_I2C_ADDR;
+          this.tunerName = 'R828D';
+        } else {
+          this.tunerAddr = R820T_I2C_ADDR;
+          this.tunerName = 'R820T2 (genérico)';
+        }
       }
+
+      // Write full R820T initial register table (0x05 .. 0x1f); fallback to 0x74 if 0x34 NACKs
+      this.shadowRegs = new Uint8Array(R820T_INIT_REGS);
+      const bulk = new Uint8Array(1 + R820T_INIT_REGS.length);
+      bulk[0] = 0x05;
+      bulk.set(this.shadowRegs, 1);
+      try {
+        await this.i2cWrite(this.tunerAddr, bulk);
+      } catch {
+        const altAddr = this.tunerAddr === R820T_I2C_ADDR ? R828D_I2C_ADDR : R820T_I2C_ADDR;
+        try {
+          await this.i2cWrite(altAddr, bulk);
+          this.tunerAddr = altAddr;
+          this.tunerName = altAddr === R828D_I2C_ADDR ? 'R828D' : 'R820T2';
+        } catch {
+          this.tunerName = 'RTL2832U (I2C directo)';
+        }
+      }
+
+      // Configure R820T IF demodulator frequency (3.57 MHz)
+      await this.setIfFreq(R820T_IF_FREQ);
+      // Disable RTL2832U test mode & enable IF AGC
+      await this.demodWriteReg(1, 0xb1, 0x1a, 1);
+    } finally {
+      await this.setI2cRepeater(false).catch(() => {});
     }
-
-    // Write full R820T initial register table (0x05 .. 0x1f)
-    this.shadowRegs = new Uint8Array(R820T_INIT_REGS);
-    const bulk = new Uint8Array(1 + R820T_INIT_REGS.length);
-    bulk[0] = 0x05;
-    bulk.set(this.shadowRegs, 1);
-    await this.i2cWrite(this.tunerAddr, bulk);
-
-    // Configure R820T IF demodulator frequency (3.57 MHz)
-    await this.setIfFreq(R820T_IF_FREQ);
-    // Disable RTL2832U test mode & enable IF AGC
-    await this.demodWriteReg(1, 0xb1, 0x1a, 1);
-    await this.setI2cRepeater(false);
   }
 
   private async setIfFreq(ifFreqHz: number): Promise<void> {
@@ -317,9 +392,11 @@ export class Rtl2832uUsbDevice {
     await this.probeAndInitTuner();
     await this.setFreqCorrection(options.ppmError);
     await this.setSampleRate(options.sampleRateHz);
-    await this.setGain(options.agc, options.gainDb);
-    await this.setBiasT(options.biasT);
-    await this.setCenterFreq(options.frequencyHz);
+    await this.setGain(options.agc, options.gainDb).catch(() => {});
+    if (options.biasT) {
+      await this.setBiasT(true).catch(() => {});
+    }
+    await this.setCenterFreq(options.frequencyHz).catch(() => {});
     await this.resetBuffer();
   }
 
